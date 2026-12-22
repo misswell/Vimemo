@@ -181,6 +181,97 @@ final class TimelineInteractionTests: XCTestCase {
 
     // MARK: - Long sources stay operable
 
+    @MainActor func testLongVideoFinderSwipesCancelsAndAppliesFocusedSelection() async throws {
+        let source = try await syntheticVideo(duration: 180)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let app = XCUIApplication()
+        app.launchArguments = ["--test-library", UUID().uuidString, "--test-editor-video", source.path, "-unlimitedDuration", "NO"]
+        app.launch()
+        let body = revealTimeline(app)
+        let original = selection(app)
+        let originalDuration = original.end - original.start
+        let finderTrack = app.descendants(matching: .any)["timelineFinderTrack"].firstMatch
+        let finderTime = app.descendants(matching: .any)["timelineFinderTime"].firstMatch
+        let cancel = app.buttons["timelineFinderCancel"]
+        let apply = app.buttons["timelineFinderApply"]
+
+        func tapEmptyStrip() {
+            let (origin, strip) = stripGeometry(app)
+            let blank = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: origin + strip * 0.75, dy: body.frame.midY))
+            blank.tap()
+        }
+        func waitForFinderControls() {
+            XCTAssertTrue(finderTrack.waitForExistence(timeout: 10), "Empty-strip tap must open the finder filmstrip")
+            XCTAssertTrue(finderTime.waitForExistence(timeout: 10), "The finder must show its mm:ss.xx time label")
+            XCTAssertTrue(cancel.waitForExistence(timeout: 10), "The finder must offer cancel")
+            XCTAssertTrue(apply.waitForExistence(timeout: 10), "The finder must offer apply")
+            let deadline = Date().addingTimeInterval(8)
+            while !(finderTrack.isHittable && cancel.isHittable && apply.isHittable), Date() < deadline {
+                let origin = app.coordinate(withNormalizedOffset: .zero)
+                let height = app.frame.height
+                origin.withOffset(CGVector(dx: app.frame.width * 0.98, dy: height * 0.65))
+                    .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: app.frame.width * 0.98, dy: height * 0.4)))
+            }
+            XCTAssertTrue(finderTrack.isHittable, "The finder filmstrip must be visible before swiping")
+            XCTAssertTrue(cancel.isHittable, "Cancel must be visible before tapping")
+            XCTAssertTrue(apply.isHittable, "Apply must be visible before tapping")
+        }
+        func waitForFinderTime(above previous: Double, timeout: TimeInterval = 5) -> Double {
+            let deadline = Date().addingTimeInterval(timeout)
+            var value = seconds(finderTime)
+            var stableSince = Date()
+            while Date() < deadline {
+                usleep(120_000)
+                let next = seconds(finderTime)
+                if abs(next - value) > 0.005 {
+                    value = next
+                    stableSince = Date()
+                } else if value > previous + 0.001, Date().timeIntervalSince(stableSince) >= 0.35 {
+                    return value
+                }
+            }
+            return value
+        }
+
+        tapEmptyStrip()
+        waitForFinderControls()
+        let beforeSwipe = waitForFinderTime(above: -1)
+        XCTAssertEqual(beforeSwipe, 135, accuracy: 2, "A tap at 75% must land at 02:15")
+        finderTrack.swipeLeft()
+        let advanced = waitForFinderTime(above: beforeSwipe)
+        XCTAssertGreaterThan(advanced, beforeSwipe, "Swiping the filmstrip left must move forward in time")
+        XCTAssertLessThanOrEqual(advanced, 180.05, "Finder time must stay inside the source")
+        attach(app, "long-video-finder-located")
+
+        cancel.tap()
+        XCTAssertTrue(finderTrack.waitForNonExistence(timeout: 5), "Cancel must leave finder mode")
+        let afterCancel = selection(app)
+        XCTAssertEqual(afterCancel.start, original.start, accuracy: 0.001, "Cancel must preserve the selection start")
+        XCTAssertEqual(afterCancel.end, original.end, accuracy: 0.001, "Cancel must preserve the selection end")
+
+        let (left, width) = stripGeometry(app)
+        let start = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: left + width * 0.65, dy: body.frame.midY))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: width * 0.15, dy: 0)))
+        waitForFinderControls()
+        let located = waitForFinderTime(above: -1)
+        XCTAssertEqual(located, 144, accuracy: 2, "Overview drag must land at the finger's absolute time")
+        XCTAssertGreaterThan(located, original.start + 0.05, "Finder must locate a time away from the original selection")
+        XCTAssertLessThanOrEqual(located, 180.05, "Finder time must stay inside the source")
+        apply.tap()
+        XCTAssertTrue(finderTrack.waitForNonExistence(timeout: 5), "Apply must leave finder mode")
+        let applied = selection(app)
+        XCTAssertEqual(applied.start, located, accuracy: 0.05, "Apply must move the selection start to the located time")
+        XCTAssertEqual(applied.end - applied.start, originalDuration, accuracy: 0.02, "Apply must preserve the selection duration")
+        XCTAssertGreaterThan(scale(app), 20, "Apply must focus the located clip")
+        assertBoxIsTheRealWindow(app, "After applying the finder")
+        let stripWidth = stripGeometry(app).width
+        XCTAssertEqual(app.descendants(matching: .any)["timelineSelectionFrame"].firstMatch.frame.width,
+                       stripWidth / 2 + Self.stroke, accuracy: 3, "Focus must give the located clip half the strip")
+        attach(app, "long-video-finder-applied")
+    }
+
     @MainActor func testTwoHourSourceTracksTheFingerThroughPrecisionAndTravelsInOverview() async throws {
         let source = try await syntheticVideo(duration: 7200)
         defer { try? FileManager.default.removeItem(at: source) }

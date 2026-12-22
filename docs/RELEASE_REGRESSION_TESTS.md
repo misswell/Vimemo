@@ -9,6 +9,7 @@
 | 关闭批量窗口，部分临时草稿仍在导出 | 只结束所选编辑，保留其他草稿，租用结束再回收 | DraftStorageTests.testEndBatchOnlyDiscardsSelectedTemporaryDrafts |
 | 横滑预览、播放暂停、长按放大、关闭重入 | 末项可播放，播放互斥，预览构图与编辑一致，隐私默认沿用草稿 | StudioFlowTests.testBatchPreviewScrollAndPrivacyDefaults、testExportPreviewUsesEditsPlaysAndEnlarges |
 | 长视频渐进缩放，往返拖动，手指停在边缘再移回 | 无约束时出点回原位，选区及拖柄均随实际手指启停滚动，单次移动最多发布一次视口 | TimelineTests、TimelineInteractionTests |
+| 长视频找片段、滑动胶片、取消与确认 | 左滑向后定位，下拉慢移，双指以触点缩放，取消保留旧选区，确认保留时长和相对封面并聚焦，片尾不越界 | TimelineFinderTests、TimelineInteractionTests.testLongVideoFinderSwipesCancelsAndAppliesFocusedSelection |
 | GIF 倍速、旋转、镜像、裁剪、滤镜、短片和各尺寸帧率 | 检查实际画面、尺寸、帧数、累计时长，取消清除未完成文件 | GIFExportTests、ConversionTests.testCancellationRemovesPartialOutput |
 | 长 GIF 播放、隐藏、恢复及异步回调 | 读取和解码不占用主线程，预取受帧数及字节限制，取消后旧回调无效 | GIFPlaybackTests、StudioFlowTests.testGIFOptionsExportAndRestoreDraft |
 | 实况照片与 MOV | 系统识别配对，画面、封面、声音、时长和元数据正确 | ConversionTests |
@@ -24,3 +25,11 @@
 - iPad Pro 13 英寸首轮并发启动因负载过高中断。串行运行的 `ipad-retry.log` 中批量预览、短片拖动通过，两个格式切换用例失败。`ipad-formats.log` 与附件确认整屏滑动后按钮被标题栏遮挡，改为在可见区内短距离滚动。`ipad-scroll.log` 记录两项复测通过。
 - 单独的 StoreKitTest 购买、恢复、退款用例未通过。`storekit.log` 记录模拟器无法获取测试证书、交易验证失败，恢复阶段超时中断。未放宽应用验证逻辑，仍需有效 StoreKit 测试环境复验。
 - 真机和模拟器 Release 构建通过。iPhone 15 Pro 已覆盖安装、启动并回读版本。未做真实低磁盘、后台中断、长视频性能基准或 TestFlight 内购验收。
+
+## 2026-12-23 长视频定位回归
+
+基于 `752d6bd`，使用 Xcode 27.3、iOS 和 iPadOS 27.3，日志位于 `build/Review/`。
+
+- `finder2.log` 记录 51 项单元测试和 iPhone 18 Pro 7 项界面测试通过，包含两小时素材往返拖动、视口缩放、短片裁剪及封面选帧。
+- 调整缩略图查找和非整数缩放的格宽后，`finder-final.log` 记录 43 项单元测试与 iPhone 定位流程复测通过，`finder-ipad.log` 记录 iPad Pro 13 英寸定位流程通过。180 秒合成素材点按 75% 位置后左滑、取消，再拖到 80% 位置确认，核对起点、时长和聚焦比例。
+- 尚未在真机测量长视频拖动帧率及内存峰值。

@@ -373,7 +373,6 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(before.left, 0.05 / 7200 * strip, accuracy: 0.001,
                        "Touch down keeps the overview scale until the finger moves")
         let moved = model.move(translation: CGSize(width: 0.001, height: 0), clip: clip, width: strip, speed: 1, maxOutputDuration: 3)
-        let after = TimelineSelectionGeometry(state: model.state, clip: moved, width: strip)
         XCTAssertEqual(moved.start - clip.start, 0.024, accuracy: 0.001,
                        "The initial delta uses the overview's current time scale")
         XCTAssertGreaterThan(model.state.zoomScale, 1, "The same finger delta also starts magnifying the viewport")
@@ -702,5 +701,88 @@ final class TimelineTests: XCTestCase {
         for time in wide.times where time >= 0 {
             XCTAssertEqual(wide.key(for: time), Int((time * 30).rounded()))
         }
+    }
+}
+
+extension TimelineTests {
+    @MainActor func testThumbnailLookupPrefersExactFramesAndBorrowsNearbyFramesWithoutCachingPlaceholders() async throws {
+        let source = try XCTUnwrap(Bundle(for: TimelineTests.self).url(forResource: "AudioFixture", withExtension: "mov"))
+        let state = TimelineState(duration: 6, frameRate: 30)
+        let plan = TimelineThumbnailPlan(state: state, frameRate: 30)
+        XCTAssertEqual(plan.interval, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(plan.times.first), 0, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(plan.times.last), 5.5, accuracy: 0.0001)
+
+        let manager = TimelineThumbnailManager()
+        await manager.load(source: source, plan: plan)
+
+        let first = try XCTUnwrap(manager.images[plan.key(for: 1.0)])
+        let second = try XCTUnwrap(manager.images[plan.key(for: 1.5)])
+        XCTAssertTrue(manager.image(for: 1.0, plan: plan) === first)
+        XCTAssertTrue(manager.image(for: 1.5, plan: plan) === second)
+
+        let missingTime = TimelineThumbnailPlan.snap(1.25, rate: plan.frameRate)
+        let missingKey = plan.key(for: missingTime)
+        XCTAssertNil(manager.images[missingKey])
+        XCTAssertNotNil(manager.image(for: missingTime, plan: plan),
+                        "A missing cell may borrow a nearby cached frame")
+        XCTAssertNil(manager.images[missingKey],
+                     "Borrowing must not publish or cache a placeholder as the exact frame")
+        XCTAssertNil(manager.image(for: 6.5, plan: plan),
+                     "Fallback is limited to about 1.5 cell intervals")
+
+        var zoomed = TimelineState(duration: 6, frameRate: 30)
+        zoomed.zoom(to: 2, anchorTime: 0, anchorFraction: 0)
+        let exactPlan = TimelineThumbnailPlan(state: zoomed, frameRate: 30)
+        XCTAssertTrue(exactPlan.times.contains { abs($0 - missingTime) < 0.0001 })
+        await manager.load(source: source, plan: exactPlan)
+        let exact = try XCTUnwrap(manager.images[missingKey])
+        XCTAssertFalse(exact === first)
+        XCTAssertFalse(exact === second)
+    }
+
+    @MainActor func testRapidThumbnailLoadingDecodesCentreFirstAndPublishesOnlyNewFrames() async throws {
+        let source = try XCTUnwrap(Bundle(for: TimelineTests.self).url(forResource: "AudioFixture", withExtension: "mov"))
+        let state = TimelineState(duration: 6, frameRate: 30)
+        let plan = TimelineThumbnailPlan(state: state, frameRate: 30)
+        let manager = TimelineThumbnailManager()
+        var addedKeys: [Int] = []
+        var previous = Set<Int>()
+        var publishCount = 0
+        let cancellable = manager.$images.dropFirst().sink { images in
+            publishCount += 1
+            let current = Set(images.keys)
+            addedKeys.append(contentsOf: current.subtracting(previous))
+            previous = current
+        }
+
+        await manager.load(source: source, plan: plan)
+        let countAfterFirstLoad = publishCount
+        await manager.load(source: source, plan: plan)
+
+        XCTAssertEqual(addedKeys.first, plan.key(for: 3.0),
+                       "The visible centre must decode before off-centre cells")
+        XCTAssertEqual(Set(addedKeys), Set(plan.times.map(plan.key(for:))))
+        XCTAssertEqual(addedKeys.count, plan.times.count)
+        XCTAssertEqual(countAfterFirstLoad, plan.times.count, "Each decoded frame publishes once")
+        XCTAssertEqual(publishCount, countAfterFirstLoad, "A cached viewport must not publish again")
+        cancellable.cancel()
+    }
+
+    @MainActor func testCancelledThumbnailLoadPublishesNothing() async throws {
+        let source = try XCTUnwrap(Bundle(for: TimelineTests.self).url(forResource: "AudioFixture", withExtension: "mov"))
+        let state = TimelineState(duration: 6, frameRate: 30)
+        let plan = TimelineThumbnailPlan(state: state, frameRate: 30)
+        let manager = TimelineThumbnailManager()
+        var publishCount = 0
+        let cancellable = manager.$images.dropFirst().sink { _ in publishCount += 1 }
+
+        let task = Task { await manager.load(source: source, plan: plan) }
+        task.cancel()
+        await task.value
+        cancellable.cancel()
+
+        XCTAssertEqual(publishCount, 0)
+        XCTAssertTrue(manager.images.isEmpty)
     }
 }

@@ -18,6 +18,8 @@ struct TimelinePinchGesture: UIViewRepresentable {
     var scrollRate: () -> Double
     var onAutoScroll: (Double) -> Void
 
+    var onTap: ((CGPoint) -> Void)?
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
@@ -31,7 +33,10 @@ struct TimelinePinchGesture: UIViewRepresentable {
         let hold = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.hold(_:)))
         hold.minimumPressDuration = 0.45
         hold.allowableMovement = 12
-        for gesture in [pan, pinch, doubleTap, hold] {
+        let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tap(_:)))
+        tap.require(toFail: doubleTap)
+        tap.require(toFail: pan)
+        for gesture in [pan, pinch, doubleTap, hold, tap] {
             gesture.delegate = coordinator
             view.addGestureRecognizer(gesture)
         }
@@ -99,7 +104,9 @@ struct TimelinePinchGesture: UIViewRepresentable {
                         owner.onMove(CGSize(width: recognizer.translation.x, height: recognizer.translation.y))
                     }
                     stopScroll()
-                    owner.onEnd(); feedback.impactOccurred(intensity: 0.5)
+                    if recognizer.state == .ended {
+                        owner.onEnd(); feedback.impactOccurred(intensity: 0.5)
+                    } else { owner.onCancel() }
                 }
                 panning = false; fine = false
             default: break
@@ -118,6 +125,9 @@ struct TimelinePinchGesture: UIViewRepresentable {
             case .ended, .cancelled, .failed: owner.onPinchEnd(); pinching = false
             default: break
             }
+        }
+        @objc func tap(_ recognizer: UITapGestureRecognizer) {
+            owner.onTap?(recognizer.location(in: recognizer.view))
         }
         @objc func reset(_ recognizer: UITapGestureRecognizer) {
             if recognizer.state == .ended { owner.onReset() }

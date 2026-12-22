@@ -7,6 +7,7 @@ struct TimelineView: View {
     var maxOutputDuration: Double? = 3
     var sourceURL: URL
     var frameRate: Double = 30
+    var onBrowse: (Double, Bool) -> Void
     var onSeek: (Double, Bool) -> Void
     @StateObject private var model = TimelineViewModel()
     @StateObject private var thumbnails = TimelineThumbnailManager()
@@ -16,7 +17,30 @@ struct TimelineView: View {
     private let controlOverhang: CGFloat = 24
     private let stripHeight: CGFloat = 58
 
+    @State private var finderStart: Double?
+    @State private var browseOrigin: CGFloat?
+    @State private var browseTime: Double?
+    private var canFind: Bool { duration >= 30 && duration > clip.duration }
+
     var body: some View {
+        if let finderStart {
+            TimelineFinder(cursor: TimelineFinderState(duration: duration, frameRate: frameRate,
+                                                       clip: clip, start: finderStart),
+                           clip: clip, source: sourceURL, thumbnails: thumbnails,
+                           preview: onBrowse, cancel: { closeFinder(clip) }) { moved in
+                clip = moved
+                model.focus(moved)
+                closeFinder(moved)
+            }
+        } else { timeline }
+    }
+
+    private func closeFinder(_ value: Clip) {
+        finderStart = nil
+        onSeek(value.cover, false)
+    }
+
+    private var timeline: some View {
         VStack(spacing: 10) {
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width - 2 * inset)
@@ -29,17 +53,26 @@ struct TimelineView: View {
                         .overlay {
                             TimelinePinchGesture(
                                 hitTest: { point in target(at: point, selection: selection, width: width) },
-                                onBegin: { target, x in model.begin(target, clip: clip, width: width, at: x - inset) },
+                                onBegin: { target, x in
+                                    if target == .viewport && canFind && !state.canScroll {
+                                        browseOrigin = x - inset
+                                    } else { model.begin(target, clip: clip, width: width, at: x - inset) }
+                                },
                                 onMove: { translation in move(translation, width: width) },
                                 onEnd: { finishDrag() },
-                                onCancel: { model.end() },
+                                onCancel: { finishDrag(cancelled: true) },
                                 onPinchBegin: { x in model.beginPinch(x: x - inset, width: width) },
                                 onPinch: { scale, x in model.pinch(scale: scale, x: x - inset, width: width) },
                                 onPinchEnd: { model.endPinch() },
                                 onReset: { withAnimation(.easeOut(duration: 0.3)) { model.reset() } },
                                 onFine: { model.setFine($0) },
                                 scrollRate: { model.autoScrollRate },
-                                onAutoScroll: { seconds in autoScroll(seconds, width: width) }
+                                onAutoScroll: { seconds in autoScroll(seconds, width: width) },
+                                onTap: { point in
+                                    let x = point.x - inset
+                                    guard canFind, point.y < 68, (0...width).contains(x) else { return }
+                                    finderStart = state.time(at: x, width: width)
+                                }
                             )
                         }
                     HStack {
@@ -88,11 +121,18 @@ struct TimelineView: View {
                 Spacer()
                 Text(clip.end.timeLabel).accessibilityIdentifier("timelineClipEnd")
             }.font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
-            Text(model.fineAdjustment ? "精细调整 · 松手锁定" : "双指缩放 · 双击全片 · 抓柄进精度 · 拖边缘自动滚动")
-                .font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
-                .lineLimit(1).minimumScaleFactor(0.85)
+            if canFind {
+                Button { finderStart = clip.start } label: {
+                    Label(model.state.canScroll ? "找片段 · 点按胶片定位" : "找片段 · 点按胶片或拖动选区外区域", systemImage: "scope")
+                        .font(.caption).frame(minHeight: 44)
+                }.foregroundStyle(StudioTheme.accent).accessibilityIdentifier("timelineFind")
+            } else {
+                Text(model.fineAdjustment ? "精细调整 · 松手锁定" : "双指缩放 · 双击全片 · 抓柄进精度 · 拖边缘自动滚动")
+                    .font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            }
         }.accessibilityElement(children: .contain).accessibilityLabel("片段裁剪时间轴")
-            .onDisappear { finishDrag(); model.endPinch() }
+            .onDisappear { finishDrag(cancelled: true); model.endPinch() }
     }
 
     private struct ThumbnailRequest: Equatable {
@@ -109,7 +149,7 @@ struct TimelineView: View {
                 ForEach(plan.times, id: \.self) { time in
                     ZStack {
                         StudioTheme.raised
-                        if let image = thumbnails.images[plan.key(for: time)] {
+                        if let image = thumbnails.image(for: time, plan: plan) {
                             Image(uiImage: image).resizable().scaledToFill()
                         }
                     }.frame(width: cellWidth, height: stripHeight).clipped()
@@ -158,6 +198,10 @@ struct TimelineView: View {
                     .frame(width: width, alignment: .center).offset(y: 18)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("timelineMinimumDurationNotice")
+            }
+            if let browseTime {
+                Capsule().fill(.white).frame(width: 3, height: 68).shadow(radius: 2)
+                    .offset(x: model.state.x(for: browseTime, width: width) - 1.5, y: 3)
             }
         }.frame(width: width, height: 114, alignment: .topLeading)
             .padding(.horizontal, controlOverhang)
@@ -248,6 +292,13 @@ struct TimelineView: View {
         return .viewport
     }
     private func move(_ translation: CGSize, width: CGFloat) {
+        if let browseOrigin {
+            let x = browseOrigin + translation.width
+            let time = min(duration - clip.duration, max(0, model.state.time(at: x, width: width)))
+            browseTime = time
+            onBrowse(time, true)
+            return
+        }
         apply(model.move(translation: translation, clip: clip, width: width, speed: speed, maxOutputDuration: maxOutputDuration))
     }
     private func autoScroll(_ deltaTime: Double, width: CGFloat) {
@@ -260,7 +311,12 @@ struct TimelineView: View {
         let time = target == .start ? value.start : (target == .end ? max(value.start, value.end - 1 / max(1, frameRate)) : value.cover)
         onSeek(time, true)
     }
-    private func finishDrag() {
+    private func finishDrag(cancelled: Bool = false) {
+        if let browseTime {
+            if cancelled { onSeek(clip.cover, false) } else { finderStart = browseTime }
+        }
+        browseOrigin = nil
+        browseTime = nil
         let editing = model.target != nil && model.target != .viewport
         model.end()
         if editing { onSeek(clip.cover, false) }

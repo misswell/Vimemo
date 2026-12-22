@@ -11,6 +11,7 @@ struct EditorView: View {
     @StateObject private var cropPreview = CoverPreview()
     @State private var cropDragging = false
     @State private var frameSettings: EditSettings?
+    @State private var finding = false
     @State private var timelineSeeking = false
     @State private var player = AVPlayer()
     @State private var preparedPreview: VideoPreview?
@@ -89,7 +90,7 @@ struct EditorView: View {
                                                 height: max(canvasWidth * 9 / 16, min(520, max(260, geometry.size.height - 92))))
                         let previewSize = previewSize(availableWidth: canvasSize.width, maxHeight: canvasSize.height)
                         HStack(alignment: .top, spacing: 24) {
-                            preview(imageSize: previewSize, canvasSize: canvasSize)
+                            preview(imageSize: previewSize, canvasSize: canvasSize).allowsHitTesting(!finding)
                                 .frame(width: geometry.size.width * 0.46)
                             editorPanels
                         }.padding(.horizontal, 24).padding(.vertical, 12)
@@ -99,7 +100,7 @@ struct EditorView: View {
                                                 height: max(canvasWidth * 9 / 16, min(320, max(160, geometry.size.height * 0.38))))
                         let previewSize = previewSize(availableWidth: canvasSize.width, maxHeight: canvasSize.height)
                         VStack(spacing: 0) {
-                            preview(imageSize: previewSize, canvasSize: canvasSize)
+                            preview(imageSize: previewSize, canvasSize: canvasSize).allowsHitTesting(!finding)
                                 .padding(.top, 6)
                             editorPanels
                         }
@@ -134,7 +135,7 @@ struct EditorView: View {
                     toolSelector
                     PrimaryButton(title: "导出 · \(project.clips.count) 个作品", symbol: "arrow.up.right") {
                         stopPlayback(); store.update(project); store.persist(); showExport = true
-                    }.disabled(exporter.running).accessibilityIdentifier("makeLivePhotos")
+                    }.disabled(exporter.running || finding).accessibilityIdentifier("makeLivePhotos")
                 }.frame(maxWidth: 680).frame(maxWidth: .infinity).padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 8)
                     .background(.bar)
             }
@@ -228,8 +229,15 @@ struct EditorView: View {
         ScrollView {
             VStack(spacing: 16) {
                 if tool == 0 {
-                    clipSelector
-                    timelineCard
+                    clipSelector.disabled(finding)
+                    timelineCard.onDisappear {
+                        // A tool change or a switch between phone and split layouts removes the finder.
+                        if finding {
+                            finding = false
+                            timelineSeeking = false
+                            seekFrame(clip.cover)
+                        }
+                    }
                 } else { toolPanel }
             }.frame(maxWidth: 680).frame(maxWidth: .infinity)
                 .padding(.horizontal, 16).padding(.vertical, 12)
@@ -247,7 +255,7 @@ struct EditorView: View {
                     stopPlayback(); preparedPreview = nil; store.errorMessage = message
                 })
                 if !playing || !playerFrameReady {
-                    if cropPreview.isSettled, let image = cropPreview.image {
+                    if !timelineSeeking, cropPreview.isSettled, let image = cropPreview.image {
                         CropPositionPreview(image: image, x: project.settings.cropX, y: project.settings.cropY,
                                             zoom: project.settings.effectiveCropZoom, editing: cropDragging)
                     } else if let coverImage = framePreview.image {
@@ -367,32 +375,39 @@ struct EditorView: View {
         StudioCard {
             VStack(spacing: 16) {
                 SectionLabel(title: "裁剪片段", detail: "原视频 \(project.duration.timeLabel)")
-                TimelineView(clip: clipBinding, duration: project.duration, speed: project.settings.speed, maxOutputDuration: project.settings.maxOutputDuration, sourceURL: sourceURL, frameRate: project.frameRate) { time, editing in
+                TimelineView(clip: clipBinding, duration: project.duration, speed: project.settings.speed, maxOutputDuration: project.settings.maxOutputDuration, sourceURL: sourceURL,
+                             frameRate: project.frameRate, onBrowse: { time, editing in
+                    finding = true
+                    timelineSeeking = true
+                    seekFrame(time, scrubbing: editing, videoOnly: true)
+                }) { time, editing in
+                    finding = false
                     timelineSeeking = editing
                     seekFrame(time, scrubbing: editing)
                 }
-                if project.settings.maxOutputDuration == nil {
-                    Button("使用整段视频") {
-                        var value = clip; value.start = 0; value.end = project.duration
-                        value.normalize(sourceDuration: project.duration, speed: project.settings.speed, maxOutputDuration: nil)
-                        project.clips[clipIndex] = value
-                    }.font(.system(size: 12, weight: .medium)).accessibilityIdentifier("useFullVideo")
+                if !finding {
+                    if project.settings.maxOutputDuration == nil {
+                        Button("使用整段视频") {
+                            var value = clip; value.start = 0; value.end = project.duration
+                            value.normalize(sourceDuration: project.duration, speed: project.settings.speed, maxOutputDuration: nil)
+                            project.clips[clipIndex] = value
+                        }.font(.system(size: 12, weight: .medium)).accessibilityIdentifier("useFullVideo")
+                    }
+                    FrameSelectionControl(time: Binding(get: { clip.cover }, set: { time in
+                        project.clips[clipIndex].coverPhotoFilename = nil
+                        project.clips[clipIndex].cover = time
+                    }), range: clip.start...max(clip.start, clip.end - 1 / max(1, project.frameRate)), frameRate: project.frameRate, photoCover: clip.coverPhotoFilename != nil, identifierPrefix: "timeline") { time, editing in
+                        timelineSeeking = editing
+                        seekFrame(time, scrubbing: editing)
+                    }
+                    DisclosureGroup("精确裁剪") {
+                        HStack {
+                            VStack(spacing: 8) { Text("入点 \(clip.start.timeLabel)"); timeStepper(isStart: true) }
+                            Spacer()
+                            VStack(spacing: 8) { Text("出点 \(clip.end.timeLabel)"); timeStepper(isStart: false) }
+                        }.font(.caption).padding(.top, 12)
+                    }.font(.caption)
                 }
-                FrameSelectionControl(time: Binding(get: { clip.cover }, set: { time in
-                    project.clips[clipIndex].coverPhotoFilename = nil
-                    project.clips[clipIndex].cover = time
-                }), range: clip.start...max(clip.start, clip.end - 1 / max(1, project.frameRate)), frameRate: project.frameRate, photoCover: clip.coverPhotoFilename != nil, identifierPrefix: "timeline") { time, editing in
-                    timelineSeeking = editing
-                    seekFrame(time, scrubbing: editing)
-                }
-                DisclosureGroup("精确裁剪") {
-                    HStack {
-                        VStack(spacing: 8) { Text("入点 \(clip.start.timeLabel)"); timeStepper(isStart: true) }
-                        Spacer()
-                        VStack(spacing: 8) { Text("出点 \(clip.end.timeLabel)"); timeStepper(isStart: false) }
-                    }.font(.caption).padding(.top, 12)
-                }.font(.caption)
-
             }
         }.buttonStyle(.plain)
     }
@@ -513,7 +528,7 @@ struct EditorView: View {
         }
     }
 
-    private func seekFrame(_ time: Double, scrubbing: Bool = false) {
+    private func seekFrame(_ time: Double, scrubbing: Bool = false, videoOnly: Bool = false) {
         stopPlayback()
         if frameSettings != project.settings {
             let renderer = CoverFrameRenderer(source: sourceURL, project: project)
@@ -522,7 +537,7 @@ struct EditorView: View {
             }
             frameSettings = project.settings
         }
-        framePreview.request(time: time, photo: clip.coverPhotoFilename.map { store.url(for: $0) }, exact: !scrubbing)
+        framePreview.request(time: time, photo: videoOnly ? nil : clip.coverPhotoFilename.map { store.url(for: $0) }, exact: !scrubbing)
     }
     private func refreshPreview(seekCover: Bool = true) {
         stopPlayback()
