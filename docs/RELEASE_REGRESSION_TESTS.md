@@ -1,0 +1,26 @@
+# Vimemo 回归清单
+
+在独立测试库和模拟器执行，保留用户草稿与系统相册。每轮记录源码版本、系统、设备、测试结果和未覆盖项。涉及转换核心时必须用系统 PHLivePhoto 验证实际配对文件。
+
+| 场景 | 预期 | 自动化入口 |
+| --- | --- | --- |
+| 多选草稿的拍摄时间、位置开关不同 | 默认沿用每项设置，显式统一保留或移除只作用于对应字段，检查实际 JPEG 的 GPS 和 EXIF | DraftStorageTests.testMixedBatchRetainsIndividualMetadataUnlessExplicitlyOverridden、ConversionTests.testMixedPrivacyIsReflectedInActualJPEGMetadata |
+| 成品生成后写索引失败，重启、二次重启、删除 | 不记为成功，完整记录只恢复一次，无效恢复记录只保护对应目录 | DraftStorageTests.testFailedIndexWriteDoesNotReportSuccessAndRecoversOnce、testUnreadableRecoveryEntryProtectsOnlyItsOwnOutput |
+| 关闭批量窗口，部分临时草稿仍在导出 | 只结束所选编辑，保留其他草稿，租用结束再回收 | DraftStorageTests.testEndBatchOnlyDiscardsSelectedTemporaryDrafts |
+| 横滑预览、播放暂停、长按放大、关闭重入 | 末项可播放，播放互斥，预览构图与编辑一致，隐私默认沿用草稿 | StudioFlowTests.testBatchPreviewScrollAndPrivacyDefaults、testExportPreviewUsesEditsPlaysAndEnlarges |
+| 长视频渐进缩放，往返拖动，手指停在边缘再移回 | 无约束时出点回原位，选区及拖柄均随实际手指启停滚动，单次移动最多发布一次视口 | TimelineTests、TimelineInteractionTests |
+| GIF 倍速、旋转、镜像、裁剪、滤镜、短片和各尺寸帧率 | 检查实际画面、尺寸、帧数、累计时长，取消清除未完成文件 | GIFExportTests、ConversionTests.testCancellationRemovesPartialOutput |
+| 长 GIF 播放、隐藏、恢复及异步回调 | 读取和解码不占用主线程，预取受帧数及字节限制，取消后旧回调无效 | GIFPlaybackTests、StudioFlowTests.testGIFOptionsExportAndRestoreDraft |
+| 实况照片与 MOV | 系统识别配对，画面、封面、声音、时长和元数据正确 | ConversionTests |
+
+真机另验旧版本升级、磁盘不足恢复、相册授权和后台中断、实际长视频与 1280 像素 30 fps GIF 的耗时、峰值内存和掉帧。模拟器测试不替代这些验收。
+
+## 2026-12-22 至 23 日回归记录
+
+基于 `9298af0` 的本次改动使用 Xcode 27.3、iOS 27.3 和 iPadOS 27.3 验证，构建版本 1.0.14（36）。本地日志在 `build/Review/`。
+
+- `units.log` 记录 119 项通过，包括系统实况识别、实际 JPEG 元数据、索引失败恢复、两小时素材往返拖动、一次移动只发布一次视口、GIF 取消及解码缓存。另在 `recheck.log` 复测 GIF 播放 9 项通过。
+- `ui.log` 的 iPhone 18 Pro 首轮 13 项中 11 项通过。短片缩放后屏外拖柄不再存在，改读起止时间标签。草稿开关改为按实际控件宽度点击，等待状态生效，下滑展开底栏后再返回工作台。`short.log` 和 `lifecycle.log` 分别记录两项复测通过。
+- iPad Pro 13 英寸首轮并发启动因负载过高中断。串行运行的 `ipad-retry.log` 中批量预览、短片拖动通过，两个格式切换用例失败。`ipad-formats.log` 与附件确认整屏滑动后按钮被标题栏遮挡，改为在可见区内短距离滚动。`ipad-scroll.log` 记录两项复测通过。
+- 单独的 StoreKitTest 购买、恢复、退款用例未通过。`storekit.log` 记录模拟器无法获取测试证书、交易验证失败，恢复阶段超时中断。未放宽应用验证逻辑，仍需有效 StoreKit 测试环境复验。
+- 真机和模拟器 Release 构建通过。iPhone 15 Pro 已覆盖安装、启动并回读版本。未做真实低磁盘、后台中断、长视频性能基准或 TestFlight 内购验收。

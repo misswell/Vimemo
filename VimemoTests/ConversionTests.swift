@@ -131,6 +131,24 @@ final class ConversionTests: XCTestCase {
         XCTAssertEqual(duration, 3, accuracy: 0.05)
     }
 
+    func testMixedPrivacyIsReflectedInActualJPEGMetadata() async throws {
+        let exporter = LivePhotoExporter()
+        for preserve in [true, false] {
+            var draft = project()
+            draft.settings.format = .photo
+            draft.settings.preserveLocation = preserve
+            draft.settings.preserveDate = !preserve
+            draft.settings.applyExportMetadata(date: .perProject, location: .perProject)
+            let output = try await exporter.export(source: source, project: draft, clip: draft.clips[0],
+                                                   directory: folder.appendingPathComponent(UUID().uuidString)) { _ in }
+            let image = try XCTUnwrap(CGImageSourceCreateWithURL(output.thumbnailURL as CFURL, nil))
+            let metadata = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [String: Any])
+            let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            XCTAssertEqual(metadata[kCGImagePropertyGPSDictionary as String] != nil, preserve)
+            XCTAssertEqual(exif?[kCGImagePropertyExifDateTimeOriginal as String] != nil, !preserve)
+        }
+    }
+
     func testLivePhotoPairIsRecognizedAndMetadataMatches() async throws {
         var settings = EditSettings()
         settings.preserveLocation = true; settings.cropZoom = 1.8; settings.cropX = 0.35
@@ -396,7 +414,7 @@ final class ConversionTests: XCTestCase {
         XCTAssertEqual(reloaded.projects.first?.settings.ratio, .square)
         let exportFolder = root.appendingPathComponent("Exports/\(UUID().uuidString)")
         let output = try await LivePhotoExporter().export(source: store.url(for: imported.filename), project: imported, clip: imported.clips[0], directory: exportFolder) { _ in }
-        _ = store.record(output, project: imported, saved: false)
+        _ = try store.record(output, project: imported, saved: false)
         store.delete(imported)
         XCTAssertTrue(store.projects.isEmpty)
         XCTAssertEqual(store.exports.count, 1)

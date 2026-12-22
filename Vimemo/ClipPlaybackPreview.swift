@@ -19,7 +19,7 @@ struct ClipPlaybackPreview: View {
     var onPlay: () -> Void = {}
     var onEnlarge: (() -> Void)?
     @StateObject private var cover = CoverPreview()
-    @State private var player = AVPlayer()
+    @State private var player: AVPlayer?
     @State private var prepared: VideoPreview?
     @State private var playing = false
     @State private var ready = false
@@ -39,9 +39,11 @@ struct ClipPlaybackPreview: View {
     var body: some View {
         ZStack {
             Color.black
-            PreviewSurface(player: player, preview: prepared, playing: playing, onReady: { ready = $0 }, onFailure: { message in
-                stopPlayback(release: true); error = message
-            })
+            if let player, let prepared {
+                PreviewSurface(player: player, preview: prepared, playing: playing, onReady: { ready = $0 }, onFailure: { message in
+                    stopPlayback(release: true); error = message
+                })
+            }
             if prepared == nil || !ready {
                 if let image = cover.image { Image(uiImage: image).resizable().scaledToFit() }
                 else if cover.errorMessage == nil { ProgressView().tint(.white) }
@@ -100,8 +102,9 @@ struct ClipPlaybackPreview: View {
                 let preview = try await MediaProcessor.previewItem(source: source, clip: clip, settings: project.settings)
                 guard !Task.isCancelled, generation == token else { return }
                 prepared = preview; ready = false
-                player.replaceCurrentItem(with: preview.item)
-                player.isMuted = project.settings.muted || project.settings.format == .gif
+                let newPlayer = AVPlayer(playerItem: preview.item)
+                newPlayer.isMuted = project.settings.muted || project.settings.format == .gif
+                player = newPlayer
                 loading = false
                 startPlayback()
             } catch is CancellationError {} catch {
@@ -113,7 +116,7 @@ struct ClipPlaybackPreview: View {
     }
 
     private func startPlayback() {
-        guard let prepared else { return }
+        guard let prepared, let player else { return }
         let token = UUID(); generation = token
         playing = true
         player.seek(to: prepared.start, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
@@ -131,8 +134,8 @@ struct ClipPlaybackPreview: View {
 
     private func stopPlayback(release: Bool = false) {
         generation = UUID(); playbackTask?.cancel(); playbackTask = nil
-        playing = false; loading = false; player.pause()
-        if release { player.replaceCurrentItem(with: nil); prepared = nil; ready = false }
+        playing = false; loading = false; player?.pause()
+        if release { player?.replaceCurrentItem(with: nil); player = nil; prepared = nil; ready = false }
     }
 }
 

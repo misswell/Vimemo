@@ -43,23 +43,26 @@ actor LivePhotoExporter {
                 progress(1)
                 return ExportedMedia(directory: directory, urls: [thumbnail], thumbnailURL: thumbnail, format: .photo, duration: 0)
             }
-            let asset = AVURLAsset(url: source)
-            stage = "准备视频轨道"
-            DiagnosticLog.shared.record("export.stage", "op=\(operation) composition")
-            let (composition, geometry) = try await MediaProcessor.composition(for: asset, clip: clip, settings: settings)
             let duration = clip.duration / settings.speed
-            let movie = directory.appendingPathComponent("motion.mov")
-            stage = "转换视频"
-            DiagnosticLog.shared.record("export.stage", "op=\(operation) movie")
-            try await writeMovie(composition: composition, geometry: geometry, url: movie, settings: settings, identifier: settings.format == .livePhoto ? identifier : nil, coverTime: (clip.cover - clip.start) / settings.speed, duration: duration, project: project, progress: progress)
-            try Task.checkCancellation()
-            var urls = settings.format == .livePhoto ? [thumbnail, movie] : [movie]
+            var urls: [URL]
             if settings.format == .gif {
                 stage = "编码 GIF"
                 let gif = directory.appendingPathComponent("animation.gif")
-                try await writeGIF(movie: movie, url: gif, duration: duration, size: settings.effectiveGIFSize, frameRate: settings.effectiveGIFFrameRate, progress: progress)
-                try FileManager.default.removeItem(at: movie)
+                DiagnosticLog.shared.record("export.stage", "op=\(operation) gif")
+                try await writeGIF(source: source, clip: clip, settings: settings, url: gif, duration: duration, progress: progress)
+                try Task.checkCancellation()
                 urls = [gif]
+            } else {
+                let asset = AVURLAsset(url: source)
+                stage = "准备视频轨道"
+                DiagnosticLog.shared.record("export.stage", "op=\(operation) composition")
+                let (composition, geometry) = try await MediaProcessor.composition(for: asset, clip: clip, settings: settings)
+                let movie = directory.appendingPathComponent("motion.mov")
+                stage = "转换视频"
+                DiagnosticLog.shared.record("export.stage", "op=\(operation) movie")
+                try await writeMovie(composition: composition, geometry: geometry, url: movie, settings: settings, identifier: settings.format == .livePhoto ? identifier : nil, coverTime: (clip.cover - clip.start) / settings.speed, duration: duration, project: project, progress: progress)
+                try Task.checkCancellation()
+                urls = settings.format == .livePhoto ? [thumbnail, movie] : [movie]
             }
             completed = true
             DiagnosticLog.shared.record("export.completed", "op=\(operation)")
@@ -239,28 +242,144 @@ actor LivePhotoExporter {
         success = true
     }
 
-    private func writeGIF(movie: URL, url: URL, duration: Double, size: GIFSize, frameRate: GIFFrameRate, progress: @escaping @Sendable (Double) -> Void) async throws {
+    private struct NativeGIFReadFailure: Error {
+        let frameIndex: Int
+        let underlying: Error
+    }
+
+    private func writeGIF(source: URL, clip: Clip, settings: EditSettings, url: URL, duration: Double, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let size = settings.effectiveGIFSize
+        let frameRate = settings.effectiveGIFFrameRate
         let fps = Double(frameRate.rawValue)
         let count = max(1, Int(ceil(duration * fps - 1e-9)))
+        var gifSettings = settings
+        gifSettings.muted = true
+        let asset = AVURLAsset(url: source)
+        let maxSize = CGSize(width: size.rawValue, height: size.rawValue)
+        var layout: MediaProcessor.NativeFrameLayout?
+        do {
+            layout = try await MediaProcessor.nativeFrameLayout(asset: asset, settings: gifSettings, maxSize: maxSize)
+        } catch {
+            try Task.checkCancellation()
+            DiagnosticLog.shared.record("gif.layout-fallback", error: error)
+        }
+        var completedFrames = 0
+        if let layout {
+            do {
+                try await writeNativeGIF(asset: asset, clip: clip, settings: gifSettings, layout: layout, url: url, duration: duration, frameRate: frameRate, count: count, progress: progress)
+                DiagnosticLog.shared.record("gif.completed", "frames=\(count) path=native")
+                return
+            } catch let failure as NativeGIFReadFailure {
+                try Task.checkCancellation()
+                completedFrames = failure.frameIndex
+                DiagnosticLog.shared.record("gif.reader-fallback", "frame=\(failure.frameIndex)", error: failure.underlying)
+                try? FileManager.default.removeItem(at: url)
+            } catch is CancellationError {
+                throw CancellationError()
+            }
+        }
+        try Task.checkCancellation()
+        try await writeComposedGIF(asset: asset, clip: clip, settings: gifSettings, targetSize: layout?.outputSize, maxDimension: size.rawValue, url: url, duration: duration, frameRate: frameRate, count: count, progress: progress, completedFrames: completedFrames)
+        DiagnosticLog.shared.record("gif.completed", "frames=\(count) path=composition")
+    }
+
+    private func writeNativeGIF(asset: AVURLAsset, clip: Clip, settings: EditSettings, layout: MediaProcessor.NativeFrameLayout, url: URL, duration: Double, frameRate: GIFFrameRate, count: Int, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let fps = Double(frameRate.rawValue)
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, count, nil) else { throw StudioError.message("无法创建 GIF 文件。") }
         CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: size.rawValue, height: size.rawValue)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = false
+        generator.maximumSize = layout.decodeSize
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         for index in 0..<count {
             try Task.checkCancellation()
-            let result = try await generator.image(at: CMTime(seconds: Double(index) / fps, preferredTimescale: 600))
-            // GIF stores hundredths of a second. Round cumulative boundaries so
-            // rates such as 12/24/30 fps retain the correct overall playback speed.
-            let begin = (Double(index) / fps * 100).rounded()
-            let end = (min(duration, Double(index + 1) / fps) * 100).rounded()
-            let delay = max(1, end - begin) / 100
-            CGImageDestinationAddImage(destination, result.image, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
-            progress(0.85 + 0.14 * Double(index + 1) / Double(count))
+            let outputTime = Double(index) / fps
+            let sourceTime = min(clip.end - 1.0 / 600, clip.start + outputTime * settings.speed)
+            let decoded: CGImage
+            do {
+                decoded = try await MediaProcessor.decodedFrame(generator, at: CMTime(seconds: sourceTime, preferredTimescale: 600), trace: false)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                throw NativeGIFReadFailure(frameIndex: index, underlying: error)
+            }
+            try Task.checkCancellation()
+            let frame = try autoreleasepool {
+                try MediaProcessor.renderNativeFrame(decoded, settings: settings, outputSize: layout.outputSize, sourceTransform: layout.sourceTransform)
+            }
+            let delay = gifDelay(index: index, duration: duration, fps: fps)
+            CGImageDestinationAddImage(destination, frame, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
+            progress(0.1 + 0.85 * Double(index + 1) / Double(count))
         }
+        try Task.checkCancellation()
         guard CGImageDestinationFinalize(destination) else { throw StudioError.message("GIF 写入失败。") }
+    }
+
+    private func writeComposedGIF(asset: AVURLAsset, clip: Clip, settings: EditSettings, targetSize: CGSize?, maxDimension: Int, url: URL, duration: Double, frameRate: GIFFrameRate, count: Int, progress: @escaping @Sendable (Double) -> Void, completedFrames: Int) async throws {
+        let fps = Double(frameRate.rawValue)
+        let (composition, geometry) = try await MediaProcessor.composition(for: asset, clip: clip, settings: settings)
+        let outputSize = targetSize ?? Self.scaledGIFSize(geometry.renderSize, maxDimension: maxDimension)
+        let reader = try AVAssetReader(asset: composition)
+        let tracks = try await composition.loadTracks(withMediaType: .video)
+        let output = AVAssetReaderVideoCompositionOutput(videoTracks: tracks, videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        output.videoComposition = geometry
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw StudioError.message("无法解码这个视频。") }
+        reader.add(output)
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, count, nil) else { throw StudioError.message("无法创建 GIF 文件。") }
+        CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        guard reader.startReading() else { throw reader.error ?? StudioError.message("无法解码这个视频。") }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var pending = output.copyNextSampleBuffer()
+        var currentBuffer: CVPixelBuffer?
+        for index in 0..<count {
+            try Task.checkCancellation()
+            let targetTime = CMTime(seconds: Double(index) / fps, preferredTimescale: 600)
+            while let sample = pending, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), targetTime) <= 0 {
+                if let buffer = CMSampleBufferGetImageBuffer(sample) { currentBuffer = buffer }
+                pending = output.copyNextSampleBuffer()
+            }
+            if currentBuffer == nil {
+                while let sample = pending {
+                    pending = output.copyNextSampleBuffer()
+                    if let buffer = CMSampleBufferGetImageBuffer(sample) {
+                        currentBuffer = buffer
+                        break
+                    }
+                }
+            }
+            if reader.status == .failed { throw reader.error ?? StudioError.message("视频读取失败。") }
+            guard let buffer = currentBuffer else { throw reader.error ?? StudioError.message("无法读取 GIF 帧。") }
+            let frame = try autoreleasepool {
+                var image = MediaProcessor.filtered(CIImage(cvPixelBuffer: buffer), settings: settings)
+                image = image.transformed(by: CGAffineTransform(scaleX: outputSize.width / geometry.renderSize.width, y: outputSize.height / geometry.renderSize.height))
+                let bounds = CGRect(origin: .zero, size: outputSize)
+                image = image.cropped(to: bounds)
+                guard let rendered = MediaProcessor.context.createCGImage(image, from: bounds, format: .RGBA8, colorSpace: MediaProcessor.videoColorSpace) else {
+                    throw StudioError.message("无法读取 GIF 帧。")
+                }
+                return rendered
+            }
+            let delay = gifDelay(index: index, duration: duration, fps: fps)
+            CGImageDestinationAddImage(destination, frame, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay, kCGImagePropertyGIFUnclampedDelayTime: delay]] as CFDictionary)
+            if index >= completedFrames { progress(0.1 + 0.85 * Double(index + 1) / Double(count)) }
+        }
+        try Task.checkCancellation()
+        guard reader.status != .failed else { throw reader.error ?? StudioError.message("视频读取失败。") }
+        guard CGImageDestinationFinalize(destination) else { throw StudioError.message("GIF 写入失败。") }
+    }
+
+    private func gifDelay(index: Int, duration: Double, fps: Double) -> Double {
+        // GIF stores hundredths of a second. Round cumulative boundaries so
+        // rates such as 12/24/30 fps retain the correct overall playback speed.
+        let begin = (Double(index) / fps * 100).rounded()
+        let end = (min(duration, Double(index + 1) / fps) * 100).rounded()
+        return max(1, end - begin) / 100
+    }
+
+    nonisolated static func scaledGIFSize(_ renderSize: CGSize, maxDimension: Int) -> CGSize {
+        let scale = min(1, CGFloat(maxDimension) / max(renderSize.width, renderSize.height))
+        return CGSize(width: max(2, floor(renderSize.width * scale / 2) * 2), height: max(2, floor(renderSize.height * scale / 2) * 2))
     }
 
     func saveToPhotos(_ media: ExportedMedia, project: VideoProject) async throws {

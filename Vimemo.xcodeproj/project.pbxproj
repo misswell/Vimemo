@@ -61,6 +61,7 @@
 		D484F6EFC317F268E5D31B56 /* ThumbnailLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B0839D33DF7EF490619010 /* ThumbnailLoader.swift */; };
 		E43F93FA322BEEB9FF80AFA9 /* CoverPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99A09C42B31EADE21A37BA7C /* CoverPreview.swift */; };
 		EBC665434B7FB80602DAD3A1 /* ThumbnailImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2F97789DC3CCD74BDCF5030 /* ThumbnailImage.swift */; };
+		F09D9F76D37BF21EF580761C /* GIFPlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18E2868FB6AB50095C5FB2AA /* GIFPlaybackTests.swift */; };
 		F46E513A9250AABCA887913D /* FrameScrubTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E9E7B0A2ADC267F0B6E0DA /* FrameScrubTests.swift */; };
 		F518BD71D4124FA7AA8C4459 /* PurchaseStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56AF31788AE3F5373000CF2C /* PurchaseStore.swift */; };
 		F53E4A804E86F9BCAE0FC326 /* VimemoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C7EB6C4F034914E55CF7210 /* VimemoApp.swift */; };
@@ -99,6 +100,7 @@
 		162A240C7111F37689EE1952 /* CoverFrameRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverFrameRenderer.swift; sourceTree = "<group>"; };
 		164CF80884B18FDBB0790EA0 /* PreviewCompositor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewCompositor.swift; sourceTree = "<group>"; };
 		175B89EDFA7EBC3587FA81AE /* CoverPreviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverPreviewTests.swift; sourceTree = "<group>"; };
+		18E2868FB6AB50095C5FB2AA /* GIFPlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GIFPlaybackTests.swift; sourceTree = "<group>"; };
 		1B4D9F0B7B088B69F6FC6162 /* PurchaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseTests.swift; sourceTree = "<group>"; };
 		1B86BB6417C0535431C93D2B /* TimelinePinchGesture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelinePinchGesture.swift; sourceTree = "<group>"; };
 		1C1DF2992F97A0A043F73C3C /* Paywall-1.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "Paywall-1.jpg"; sourceTree = "<group>"; };
@@ -223,6 +225,7 @@
 				078BBD8DC83BDFD7C61D8962 /* DurationAndCoverTests.swift */,
 				47E9E7B0A2ADC267F0B6E0DA /* FrameScrubTests.swift */,
 				41790A074019CA1042E93757 /* GIFExportTests.swift */,
+				18E2868FB6AB50095C5FB2AA /* GIFPlaybackTests.swift */,
 				F1833BB2A2319ADF80E72874 /* PickerMovieRequestTests.swift */,
 				1B4D9F0B7B088B69F6FC6162 /* PurchaseTests.swift */,
 				B7CB5A6A46F18441B45DD7F7 /* ThumbnailLoaderTests.swift */,
@@ -423,6 +426,7 @@
 				D253BDCA8F64331A652E2223 /* DurationAndCoverTests.swift in Sources */,
 				F46E513A9250AABCA887913D /* FrameScrubTests.swift in Sources */,
 				685A7562A5F2A8EAEC2CC1D1 /* GIFExportTests.swift in Sources */,
+				F09D9F76D37BF21EF580761C /* GIFPlaybackTests.swift in Sources */,
 				4957EA272B43D04FFEDA274A /* PickerMovieRequestTests.swift in Sources */,
 				FFDDD76A479820C327CFBEE0 /* PurchaseTests.swift in Sources */,
 				5D92F7C855426EEBEF936026 /* ThumbnailLoaderTests.swift in Sources */,

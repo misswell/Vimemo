@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import Vimemo
 
 final class TimelineTests: XCTestCase {
@@ -287,6 +288,66 @@ final class TimelineTests: XCTestCase {
         model.end()
     }
 
+    @MainActor func testProgressiveZoomRoundTripReturnsToTheSameTrimAndViewport() throws {
+        let model = TimelineViewModel()
+        let clip = Clip(start: 89, end: 92, cover: 90.5)
+        model.configure(duration: 180, clip: clip, width: strip, frameRate: 30)
+        let grip = try XCTUnwrap(TimelineSelectionGeometry(state: model.state, clip: clip, width: strip)
+                                    .handleGripX(isStart: false, width: strip))
+        model.begin(.end, clip: clip, width: strip, at: grip)
+        let first = model.move(translation: CGSize(width: 6, height: 0), clip: clip, width: strip,
+                               speed: 1, maxOutputDuration: nil)
+        let firstZoom = model.state.zoomScale
+        let firstStart = model.state.visibleStart
+        let firstEnd = model.state.visibleEnd
+        let farther = model.move(translation: CGSize(width: 12, height: 0), clip: first, width: strip,
+                                 speed: 1, maxOutputDuration: nil)
+        XCTAssertGreaterThan(farther.end, first.end)
+        let returned = model.move(translation: CGSize(width: 6, height: 0), clip: farther, width: strip,
+                                  speed: 1, maxOutputDuration: nil)
+        XCTAssertEqual(returned.end, first.end, accuracy: 0.000_001,
+                       "Reversing through a progressive zoom must return to the same trim")
+        XCTAssertEqual(model.state.zoomScale, firstZoom, accuracy: 0.000_001)
+        XCTAssertEqual(model.state.visibleStart, firstStart, accuracy: 0.000_001)
+        XCTAssertEqual(model.state.visibleEnd, firstEnd, accuracy: 0.000_001)
+        model.end()
+    }
+
+    @MainActor func testTwoHourRoundTripWithDifferentEventSpacing() throws {
+        let model = TimelineViewModel()
+        let initial = Clip(start: 3599, end: 3602, cover: 3601)
+        model.configure(duration: 7200, clip: initial, width: 300, frameRate: 30)
+        let geometry = TimelineSelectionGeometry(state: model.state, clip: initial, width: 300)
+        let grip = try XCTUnwrap(geometry.handleGripX(isStart: false, width: 300))
+        model.begin(.end, clip: initial, width: 300, at: grip)
+        var value = initial
+        for x in [6.0, 5.7, 2.4, 0.0] {
+            value = model.move(translation: CGSize(width: x, height: 0), clip: value,
+                               width: 300, speed: 1, maxOutputDuration: nil)
+            if x == 6 { XCTAssertGreaterThan(value.end, initial.end + 100) }
+        }
+        XCTAssertEqual(value.end, initial.end, accuracy: 0.000_001)
+        XCTAssertEqual(model.state.zoomScale, 1, accuracy: 0.000_001)
+        model.end()
+    }
+
+    @MainActor func testCoarseZoomingMovePublishesStateOnceInsteadOfOncePerPoint() throws {
+        let model = TimelineViewModel()
+        let clip = Clip(start: 89, end: 92, cover: 90.5)
+        model.configure(duration: 180, clip: clip, width: strip, frameRate: 30)
+        let grip = try XCTUnwrap(TimelineSelectionGeometry(state: model.state, clip: clip, width: strip)
+                                    .handleGripX(isStart: false, width: strip))
+        model.begin(.end, clip: clip, width: strip, at: grip)
+        var statePublishes = 0
+        let cancellable = model.$state.dropFirst().sink { _ in statePublishes += 1 }
+        _ = model.move(translation: CGSize(width: 120, height: 0), clip: clip, width: strip,
+                       speed: 1, maxOutputDuration: nil)
+        cancellable.cancel()
+        XCTAssertEqual(statePublishes, 1,
+                       "A coarse drag must publish the final viewport once, not once per sub-step")
+        model.end()
+    }
+
     @MainActor func testHandleDragTracksTheFingerPixelForPixelAfterTheRefit() {
         let model = TimelineViewModel()
         let clip = Clip(start: 3599, end: 3602, cover: 3601)
@@ -405,6 +466,37 @@ final class TimelineTests: XCTestCase {
         model.begin(.selection, clip: clip, width: strip, at: 290)
         _ = model.move(translation: CGSize(width: 10, height: 0), clip: clip, width: strip, speed: 1, maxOutputDuration: 3)
         XCTAssertEqual(model.autoScrollRate, 0, "Overview already shows the whole source")
+    }
+
+    @MainActor func testSelectionAndPrecisionHandleEdgeScrollUseTheCurrentFinger() throws {
+        let clip = Clip(start: 3599, end: 3602, cover: 3601)
+        let selectionModel = TimelineViewModel()
+        selectionModel.configure(duration: 7200, clip: clip, width: strip, frameRate: 30)
+        selectionModel.focus(clip)
+        selectionModel.begin(.selection, clip: clip, width: strip, at: 150)
+        let movedSelection = selectionModel.move(translation: CGSize(width: 130, height: 0), clip: clip,
+                                                 width: strip, speed: 1, maxOutputDuration: nil)
+        XCTAssertGreaterThan(selectionModel.autoScrollRate, 0.3,
+                             "A body drag into the edge must scroll using the current finger")
+        _ = selectionModel.move(translation: .zero, clip: movedSelection, width: strip,
+                                speed: 1, maxOutputDuration: nil)
+        XCTAssertEqual(selectionModel.autoScrollRate, 0, "Leaving the edge must stop body auto-scroll")
+        selectionModel.end()
+
+        let handleModel = TimelineViewModel()
+        handleModel.configure(duration: 7200, clip: clip, width: strip, frameRate: 30)
+        handleModel.focus(clip)
+        let geometry = TimelineSelectionGeometry(state: handleModel.state, clip: clip, width: strip)
+        let grip = try XCTUnwrap(geometry.handleGripX(isStart: false, width: strip))
+        handleModel.begin(.end, clip: clip, width: strip, at: grip)
+        let movedEnd = handleModel.move(translation: CGSize(width: 50, height: 0), clip: clip, width: strip,
+                                        speed: 1, maxOutputDuration: nil)
+        XCTAssertGreaterThan(handleModel.autoScrollRate, 0.3,
+                             "A precision handle must scroll when the finger reaches the edge")
+        _ = handleModel.move(translation: .zero, clip: movedEnd, width: strip,
+                             speed: 1, maxOutputDuration: nil)
+        XCTAssertEqual(handleModel.autoScrollRate, 0, "Leaving the edge must clear the stale handle rate")
+        handleModel.end()
     }
 
     // MARK: - Pinch and zoom buttons

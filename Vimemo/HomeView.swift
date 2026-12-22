@@ -68,7 +68,11 @@ struct HomeView: View {
         }) { project in
             EditorView(project: project).onAppear { editingID = project.id; store.beginEditing(project.id) }
         }
-        .sheet(item: $exportSelection, onDismiss: { for project in exportProjects { store.endEditing(project.id) }; exportProjects = []; batchIDs = [] }) { selection in ExportSheet(projects: selection.projects) }
+        .sheet(item: $exportSelection, onDismiss: {
+            store.endEditing(ids: Set(exportProjects.map(\.id)))
+            exportProjects = []
+            batchIDs = []
+        }) { selection in ExportSheet(projects: selection.projects) }
         .alert("需要处理", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
             if !store.retrySelections.isEmpty {
                 Button("重试导入") {

@@ -40,13 +40,13 @@ enum LibraryStorage {
               (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
         try? manager.removeItem(at: folder)
     }
-    private static func isOwned(_ item: URL, parent: URL) -> Bool {
+    static func isOwned(_ item: URL, parent: URL) -> Bool {
         let path = item.standardizedFileURL
         let owner = parent.standardizedFileURL
-        return path.deletingLastPathComponent() == owner
+        return path.deletingLastPathComponent().path == owner.path
             && (try? path.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
             && (try? owner.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
-            && path.resolvingSymlinksInPath().deletingLastPathComponent() == owner.resolvingSymlinksInPath()
+            && path.resolvingSymlinksInPath().deletingLastPathComponent().path == owner.resolvingSymlinksInPath().path
     }
     static func bytes(at root: URL) -> Int64 {
         let files = manager.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])

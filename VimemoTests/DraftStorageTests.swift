@@ -63,7 +63,7 @@ import UIKit
         XCTAssertTrue(exists(partial), "Active exports must survive cache cleanup")
         let media = try await LivePhotoExporter().export(source: store.url(for: project.filename), project: project, clip: project.clips[0], directory: folder) { _ in }
         try? FileManager.default.removeItem(at: partial)
-        _ = store.record(media, project: project, saved: false)
+        _ = try store.record(media, project: project, saved: false)
         store.releaseExportFolder(folder)
         store.releaseExportInputs(lease)
         XCTAssertFalse(exists(store.url(for: project.filename)))
@@ -260,12 +260,96 @@ import UIKit
         XCTAssertTrue(exists(store.url(for: record.files[0])))
     }
 
+    func testMixedBatchRetainsIndividualMetadataUnlessExplicitlyOverridden() {
+        for enabled in [true, false] {
+            var settings = EditSettings()
+            settings.preserveDate = !enabled
+            settings.preserveLocation = enabled
+            settings.applyExportMetadata(date: .perProject, location: .perProject)
+            XCTAssertEqual(settings.preserveLocation, enabled)
+            XCTAssertEqual(settings.preserveDate, !enabled)
+            settings.applyExportMetadata(date: .keep, location: .remove)
+            XCTAssertTrue(settings.preserveDate)
+            XCTAssertFalse(settings.preserveLocation)
+            settings.applyExportMetadata(date: .remove, location: .keep)
+            XCTAssertFalse(settings.preserveDate)
+            XCTAssertTrue(settings.preserveLocation)
+        }
+    }
+
+    func testEndBatchOnlyDiscardsSelectedTemporaryDrafts() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        let original = try await store.importVideo(source, title: "Saved")
+        store.setSavesDrafts(false)
+        var edited = original
+        edited.title = "Transient"
+        store.update(edited)
+        let selected = try await store.importVideo(source, title: "Selected")
+        let other = try await store.importVideo(source, title: "Other")
+        let lease = store.retainExportInputs([selected])
+        store.endEditing(ids: [edited.id, selected.id])
+        XCTAssertEqual(store.projects.map(\.title), ["Other", "Saved"])
+        XCTAssertTrue(exists(store.url(for: selected.filename)))
+        store.releaseExportInputs(lease)
+        XCTAssertFalse(exists(store.url(for: selected.filename)))
+        XCTAssertTrue(exists(store.url(for: other.filename)))
+    }
+
+    func testFailedIndexWriteDoesNotReportSuccessAndRecoversOnce() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        var project = try await store.importVideo(source, title: "Recovered")
+        project.settings.format = .photo
+        let index = root.appendingPathComponent("library.json")
+        let backup = root.appendingPathComponent("backup.json")
+        let manager = FileManager.default
+        try manager.moveItem(at: index, to: backup)
+        try manager.createDirectory(at: index, withIntermediateDirectories: false)
+        let job = ExportCoordinator()
+        XCTAssertTrue(job.start(projects: [project], store: store, saveToPhotos: false,
+                                purchases: PurchaseStore(observeTransactions: false)))
+        for _ in 0..<150 where job.running { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(job.running)
+        XCTAssertTrue(job.completed.isEmpty)
+        XCTAssertTrue(store.exports.isEmpty)
+        XCTAssertTrue(job.errorMessage?.contains("索引") == true)
+        try manager.removeItem(at: index)
+        try manager.moveItem(at: backup, to: index)
+        let restored = ProjectStore(root: root, defaults: defaults)
+        let record = try XCTUnwrap(restored.exports.first)
+        XCTAssertEqual(record.projectTitle, "Recovered")
+        XCTAssertTrue(exists(restored.url(for: record.thumbnailFilename)))
+        XCTAssertEqual(restored.projects.map(\.id), [project.id])
+        // Simulate termination after the atomic index write but before journal removal.
+        let folder = restored.url(for: record.thumbnailFilename).deletingLastPathComponent()
+        XCTAssertTrue(restored.journalExport(record, folder: folder))
+        let reopened = ProjectStore(root: root, defaults: defaults)
+        XCTAssertEqual(reopened.exports.map(\.id), [record.id])
+        XCTAssertFalse(try manager.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("pending-export-") })
+        reopened.delete(record)
+        XCTAssertFalse(exists(folder))
+    }
+
+    func testUnreadableRecoveryEntryProtectsOnlyItsOwnOutput() throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        let pending = root.appendingPathComponent("Exports/\(UUID().uuidString)", isDirectory: true)
+        let orphan = root.appendingPathComponent("Exports/\(UUID().uuidString)", isDirectory: true)
+        try store.reserveExport(pending)
+        for folder in [pending, orphan] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try photo().write(to: folder.appendingPathComponent("cover.jpg"))
+        }
+        let restored = ProjectStore(root: root, defaults: defaults)
+        XCTAssertTrue(restored.exports.isEmpty)
+        XCTAssertTrue(exists(pending))
+        XCTAssertFalse(exists(orphan))
+    }
+
     private func makeOutput(_ store: ProjectStore, project: VideoProject, folder: URL? = nil) throws -> ExportRecord {
         let directory = folder ?? root.appendingPathComponent("Exports/\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = directory.appendingPathComponent("\(UUID().uuidString).jpg")
         try photo().write(to: output)
-        return store.record(ExportedMedia(directory: directory, urls: [output], thumbnailURL: output,
+        return try store.record(ExportedMedia(directory: directory, urls: [output], thumbnailURL: output,
                                           format: .photo, duration: 1), project: project, saved: false)
     }
 

@@ -33,9 +33,29 @@ final class StudioFlowTests: XCTestCase {
 
     private func scrollExport(_ app: XCUIApplication, to element: XCUIElement) {
         let action = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@", "制作并保存", "制作文件")).firstMatch
-        for _ in 0..<6 {
-            if element.isHittable && element.frame.maxY < action.frame.minY - 8 { return }
-            app.scrollViews["exportOptionsScroll"].swipeUp()
+        let scroll = app.scrollViews["exportOptionsScroll"]
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            for _ in 0..<6 {
+                if element.isHittable && element.frame.maxY < action.frame.minY - 8 { return }
+                scroll.swipeUp()
+            }
+            return
+        }
+        let top = app.buttons["完成"].firstMatch.frame.maxY + 18
+        let bottom = action.frame.minY - 36
+        let center = (top + bottom) / 2
+        // A full swipe can move the second row underneath the sheet title on iPad.
+        // Use short, non-inertial drags in the margin, in either direction.
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let x = scroll.frame.maxX - 12
+        for _ in 0..<7 {
+            let frame = element.exists ? element.frame : .zero
+            if frame.minY >= top, frame.maxY <= bottom, element.isHittable { return }
+            let distance = min(190, (bottom - top) * 0.42)
+            let delta = frame.isEmpty ? -distance : max(-distance, min(distance, center - frame.midY))
+            let start = origin.withOffset(CGVector(dx: x, dy: center - delta / 2))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: delta)),
+                        withVelocity: XCUIGestureVelocity(rawValue: 450), thenHoldForDuration: 0.25)
         }
     }
 
@@ -180,6 +200,31 @@ final class StudioFlowTests: XCTestCase {
         second.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.35)).tap()
         XCTAssertEqual(first.value as? String, "未选择")
         XCTAssertEqual(second.value as? String, "已选择")
+    }
+
+    @MainActor func testBatchPreviewScrollAndPrivacyDefaults() throws {
+        let app = batchFixture()
+        enterDraftSelection(app)
+        app.buttons["draftSelectAll"].tap()
+        app.buttons["draftExportSelected"].tap()
+        let strip = app.scrollViews["exportPreviewStrip"]
+        XCTAssertTrue(strip.waitForExistence(timeout: 8))
+        let last = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                   "exportClipPreview-", "批量草稿 1")).firstMatch
+        if !last.isHittable { strip.swipeLeft() }
+        XCTAssertTrue(last.waitForExistence(timeout: 5))
+        last.tap()
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "正在播放"), object: last)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed)
+        last.tap()
+        let privacy = app.buttons["拍摄信息与隐私"]
+        scrollExport(app, to: privacy)
+        privacy.tap()
+        let choices = app.buttons.matching(NSPredicate(format: "value == %@ OR label CONTAINS %@", "沿用各草稿", "沿用各草稿"))
+        XCTAssertTrue(choices.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(choices.count, 2)
+        app.buttons["完成"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["3 个草稿 · 自动保存已开启"].waitForExistence(timeout: 5))
     }
 
     @MainActor func testBulkDraftDeletionRequiresConfirmationAndPersists() throws {
@@ -414,12 +459,18 @@ final class StudioFlowTests: XCTestCase {
         endGrip.press(forDuration: 0.05, thenDragTo: endGrip.withOffset(CGVector(dx: 24, dy: 0)))
         XCTAssertNotEqual(end.value as? String, shortEnd, "The cover line must not intercept the end")
         let beforeCover = cover.value as? String
-        let clipStart = start.value as? String, clipEnd = end.value as? String
+        // Progressive zoom may move the opposite grip outside the viewport.
+        // The time labels still expose both real endpoints throughout the drag.
+        let startTime = app.staticTexts["timelineClipStart"]
+        let endTime = app.staticTexts["timelineClipEnd"]
+        let clipStart = startTime.label, clipEnd = endTime.label
+        XCTAssertFalse(clipStart.isEmpty)
+        XCTAssertFalse(clipEnd.isEmpty)
         let arrow = cover.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         arrow.press(forDuration: 0.05, thenDragTo: arrow.withOffset(CGVector(dx: -8, dy: 0)))
         XCTAssertNotEqual(cover.value as? String, beforeCover)
-        XCTAssertEqual(start.value as? String, clipStart)
-        XCTAssertEqual(end.value as? String, clipEnd)
+        XCTAssertEqual(startTime.label, clipStart)
+        XCTAssertEqual(endTime.label, clipEnd)
         screenshot(app, name: "short-clip-separate-cover-grip")
     }
 
@@ -761,18 +812,30 @@ final class StudioFlowTests: XCTestCase {
         app.launch()
         selectTab(app, title: "设置")
         let toggle = app.switches["saveDrafts"]
-        for _ in 0..<4 where !toggle.isHittable { app.swipeUp() }
+        for _ in 0..<4 where !toggle.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "1")
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
-        XCTAssertEqual(toggle.value as? String, "0")
+        func flipDraftSaving(to value: String) {
+            // SwiftUI can expose either the entire row or the switch itself.
+            if toggle.frame.width > 100 {
+                toggle.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
+                    .withOffset(CGVector(dx: -38, dy: 0)).tap()
+            } else {
+                toggle.tap()
+            }
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: toggle)
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
+        }
+        flipDraftSaving(to: "0")
         screenshot(app, name: "17-draft-storage-setting")
+        app.swipeDown()
         selectTab(app, title: "工作台")
         app.buttons["试试示例"].tap()
         XCTAssertTrue(app.buttons["makeLivePhotos"].waitForExistence(timeout: 10))
         app.buttons["makeLivePhotos"].tap()
+        scrollExport(app, to: app.buttons["静态照片"])
         app.buttons["静态照片"].tap()
-        app.swipeUp()
+        scrollExport(app, to: app.buttons["本机作品 / 分享文件"])
         app.buttons["本机作品 / 分享文件"].tap()
         app.buttons["制作文件 · 1 个作品"].tap()
         XCTAssertTrue(app.staticTexts["已制作 1 个作品"].waitForExistence(timeout: 30))
@@ -781,20 +844,37 @@ final class StudioFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["下一张实况，从这里开始"].waitForExistence(timeout: 5))
         app.terminate(); app.launch()
         selectTab(app, title: "作品")
-        XCTAssertTrue(app.staticTexts["海边的最后一束光"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                      "export-", "海边的最后一束光")).firstMatch.waitForExistence(timeout: 10))
         selectTab(app, title: "设置")
-        for _ in 0..<4 where !toggle.isHittable { app.swipeUp() }
+        for _ in 0..<4 where !toggle.isHittable { app.swipeUp(velocity: .slow) }
         XCTAssertEqual(toggle.value as? String, "0")
-        app.buttons["clearTemporaryCache"].tap()
+        let clear = app.buttons["clearTemporaryCache"]
+        for _ in 0..<3 where !clear.isHittable { app.swipeUp(velocity: .slow) }
+        clear.tap()
         XCTAssertTrue(app.alerts["临时缓存已检查"].waitForExistence(timeout: 5))
         app.alerts.buttons["好"].tap()
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+        flipDraftSaving(to: "1")
+        app.swipeDown()
         selectTab(app, title: "工作台")
         app.buttons["试试示例"].tap()
         XCTAssertTrue(app.buttons["返回工作台"].waitForExistence(timeout: 10))
         app.buttons["返回工作台"].tap()
         app.terminate(); app.launch()
-        XCTAssertTrue(app.staticTexts["海边的最后一束光"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                      "draft-", "海边的最后一束光")).firstMatch.waitForExistence(timeout: 10))
+    }
+
+    private func selectExportFormat(_ app: XCUIApplication, title: String) {
+        let button = app.buttons[title]
+        scrollExport(app, to: button)
+        XCTAssertTrue(button.isHittable)
+        // Aim at the format label within the sheet, away from the fixed action bar.
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)).tap()
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "已选择"), object: button)
+        let result = XCTWaiter.wait(for: [selected], timeout: 5)
+        if result != .completed { screenshot(app, name: "format-selection-failure") }
+        XCTAssertEqual(result, .completed, "Expected selected format " + title)
     }
 
     @MainActor func testGIFOptionsExportAndRestoreDraft() throws {
@@ -803,7 +883,7 @@ final class StudioFlowTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["makeLivePhotos"].waitForExistence(timeout: 10))
         app.buttons["makeLivePhotos"].tap()
-        app.buttons["GIF 动图"].tap()
+        selectExportFormat(app, title: "GIF 动图")
         let size = app.buttons["gifSize480"]
         scrollExport(app, to: size)
         XCTAssertTrue(size.waitForExistence(timeout: 5))
@@ -839,7 +919,7 @@ final class StudioFlowTests: XCTestCase {
         scrollExport(app, to: app.buttons["gifSize480"])
         XCTAssertTrue(app.buttons["gifSize480"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons["gifSize480"].value as? String, "已选择")
-        app.swipeUp()
+        scrollExport(app, to: app.buttons["gifFPS24"])
         XCTAssertEqual(app.buttons["gifFPS24"].value as? String, "已选择")
     }
 
@@ -875,8 +955,7 @@ final class StudioFlowTests: XCTestCase {
         XCTAssertTrue((enlarged.value as? String ?? "").contains("胶片"))
         screenshot(app, name: "enlarged-edited-export-preview")
         app.buttons["closeExpandedPreview"].tap()
-        scrollExport(app, to: app.buttons["静态照片"])
-        app.buttons["静态照片"].tap()
+        selectExportFormat(app, title: "静态照片")
         app.scrollViews["exportOptionsScroll"].swipeDown()
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
         preview.press(forDuration: 0.8)

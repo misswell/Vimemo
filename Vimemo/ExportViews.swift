@@ -3,18 +3,35 @@ import PhotosUI
 import AVKit
 import ImageIO
 
+enum ExportMetadataChoice: String, CaseIterable {
+    case perProject = "沿用各草稿"
+    case keep = "全部保留"
+    case remove = "全部移除"
+
+    func resolve(_ original: Bool) -> Bool {
+        self == .perProject ? original : self == .keep
+    }
+}
+
+extension EditSettings {
+    mutating func applyExportMetadata(date: ExportMetadataChoice, location: ExportMetadataChoice) {
+        preserveDate = date.resolve(preserveDate)
+        preserveLocation = location.resolve(preserveLocation)
+    }
+}
+
 struct ExportSheet: View {
     @EnvironmentObject private var store: ProjectStore
     @EnvironmentObject private var coordinator: ExportCoordinator
     @EnvironmentObject private var purchases: PurchaseStore
     @Environment(\.dismiss) private var dismiss
-    @State var projects: [VideoProject]
+    let projects: [VideoProject]
     @State private var format: OutputFormat
     @State private var gifSize: GIFSize
     @State private var gifFrameRate: GIFFrameRate
     @State private var quality: ExportQuality
-    @State private var preserveDate: Bool
-    @State private var preserveLocation: Bool
+    @State private var preserveDate: ExportMetadataChoice
+    @State private var preserveLocation: ExportMetadataChoice
     @State private var saveToPhotos = true
     @State private var started = false
     @State private var sharing = false
@@ -24,14 +41,14 @@ struct ExportSheet: View {
     @State private var enlargedRecord: ExportRecord?
 
     init(projects: [VideoProject]) {
-        _projects = State(initialValue: projects)
+        self.projects = projects
         let settings = projects.first?.settings ?? EditSettings()
         _format = State(initialValue: settings.format)
         _quality = State(initialValue: settings.quality)
         _gifSize = State(initialValue: settings.effectiveGIFSize)
         _gifFrameRate = State(initialValue: settings.effectiveGIFFrameRate)
-        _preserveDate = State(initialValue: settings.preserveDate)
-        _preserveLocation = State(initialValue: settings.preserveLocation)
+        _preserveDate = State(initialValue: projects.count > 1 ? .perProject : (settings.preserveDate ? .keep : .remove))
+        _preserveLocation = State(initialValue: projects.count > 1 ? .perProject : (settings.preserveLocation ? .keep : .remove))
     }
     private var count: Int { projects.reduce(0) { $0 + $1.clips.count } }
     private var previewSelections: [ClipPreviewSelection] {
@@ -175,10 +192,10 @@ struct ExportSheet: View {
             StudioCard {
                 DisclosureGroup("拍摄信息与隐私") {
                     VStack(alignment: .leading, spacing: 15) {
-                        Toggle("保留原始拍摄时间", isOn: $preserveDate).font(.system(size: 14))
+                        metadataControl("保留原始拍摄时间", choice: $preserveDate)
                         Divider()
-                        Toggle("保留原始位置", isOn: $preserveLocation).font(.system(size: 14))
-                        Text("仅保留导入文件中已有的信息。缺少拍摄时间时，相册使用导出时间。位置默认关闭。").font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
+                        metadataControl("保留原始位置", choice: $preserveLocation)
+                        Text(projects.count > 1 ? "默认沿用各草稿的选择。统一修改会应用到所选草稿，仅保留原片中已有的信息。" : "仅保留导入文件中已有的信息。缺少拍摄时间时，相册使用导出时间。位置默认关闭。").font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
                     }.padding(.top, 16)
                 }.font(.subheadline.weight(.medium))
             }
@@ -186,11 +203,23 @@ struct ExportSheet: View {
         }
     }
 
+    @ViewBuilder private func metadataControl(_ title: String, choice: Binding<ExportMetadataChoice>) -> some View {
+        if projects.count > 1 {
+            Picker(title, selection: choice) {
+                ForEach(ExportMetadataChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+        } else {
+            Toggle(title, isOn: Binding(get: { choice.wrappedValue == .keep },
+                                        set: { choice.wrappedValue = $0 ? .keep : .remove }))
+                .font(.system(size: 14))
+        }
+    }
+
     private var previewCards: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionLabel(title: "片段预览", detail: format == .photo ? "长按放大封面" : "轻点播放 · 长按放大")
             ScrollView(.horizontal) {
-                HStack(alignment: .top, spacing: 16) {
+                LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(previewSelections) { selection in
                         let dimensions = MediaProcessor.dimensions(CGSize(width: selection.project.width, height: selection.project.height), settings: selection.project.settings)
                         let scale = min(160 / dimensions.width, 180 / dimensions.height)
@@ -209,6 +238,7 @@ struct ExportSheet: View {
                     }
                 }.padding(.vertical, 2)
             }.scrollIndicators(.hidden)
+                .accessibilityIdentifier("exportPreviewStrip")
         }
     }
     @ViewBuilder private var resultView: some View {
@@ -261,16 +291,15 @@ struct ExportSheet: View {
         guard !ExportAccess.requiresUnlimited(projects, format: format) || purchases.hasUnlimited else {
             showPurchase = true; return
         }
+        var projects = self.projects
         for index in projects.indices {
             projects[index].settings.format = format
             projects[index].settings.quality = quality
             projects[index].settings.gifSize = gifSize
             projects[index].settings.gifFrameRate = gifFrameRate
-            projects[index].settings.preserveDate = preserveDate
-            projects[index].settings.preserveLocation = preserveLocation
-            store.update(projects[index])
+            projects[index].settings.applyExportMetadata(date: preserveDate, location: preserveLocation)
         }
-        store.persist()
+        store.updateExportSettings(projects)
         started = coordinator.start(projects: projects, store: store, saveToPhotos: saveToPhotos, purchases: purchases)
         if !started && ExportAccess.requiresUnlimited(projects) { showPurchase = true }
     }

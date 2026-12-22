@@ -26,6 +26,7 @@ import SwiftUI
         var zoomTargetScale: CGFloat = 1
         var zoomTravel: CGFloat = 0
         var lastFingerX: CGFloat = 0
+        var pointerX: CGFloat = 0
         var lastRawTranslationX: CGFloat = 0
         var baselineCenter: Double
         var duration: Double
@@ -154,7 +155,7 @@ import SwiftUI
             timeOffset: grabbedTime(for: target, clip: clip) - state.time(at: x, width: strip),
             gripOffset: gripOffset, zoomStartScale: zoomStartScale,
             zoomTargetScale: zoomTargetScale, zoomTravel: zoomTravel, lastFingerX: x,
-            lastRawTranslationX: 0,
+            pointerX: x, lastRawTranslationX: 0,
             baselineCenter: state.viewportCenterTime, duration: clip.duration,
             coverOffset: clip.cover - clip.start
         )
@@ -170,6 +171,26 @@ import SwiftUI
         let doublings = log2(Double(target / start))
         let idealDistance = CGFloat(doublings) * 24
         return min(idealDistance, max(24, width * 0.5))
+    }
+
+    /// Sum the per-point time scale as a geometric series. Using the same
+    /// distance function in both directions makes the result independent of
+    /// event coalescing and preserves the original scale for sub-point steps.
+    private func progressiveTimeTravel(from startX: CGFloat, to endX: CGFloat,
+                                       drag: Drag, duration: Double) -> Double {
+        let travel = Double(drag.zoomTravel)
+        let rate = log(Double(drag.zoomTargetScale / drag.zoomStartScale)) / travel
+        let secondsPerPoint = duration / Double(drag.width * drag.zoomStartScale)
+        guard rate > 0 else { return Double(endX - startX) * secondsPerPoint }
+
+        func offset(at x: CGFloat) -> Double {
+            let distance = Double(abs(x - drag.originX))
+            let steps = min(floor(distance), ceil(travel))
+            let ramp = expm1(-rate * steps) / expm1(-rate)
+            let tail = (distance - steps) * exp(-rate * min(steps, travel))
+            return (x >= drag.originX ? 1 : -1) * (ramp + tail) * secondsPerPoint
+        }
+        return offset(at: endX) - offset(at: startX)
     }
 
     private func edgeAnchorX(target: Target, fingerX: CGFloat, gripOffset: CGFloat,
@@ -201,38 +222,44 @@ import SwiftUI
         current.width = max(1, width)
         current.speed = speed
         current.maxOutputDuration = maxOutputDuration
+        current.pointerX = current.originX + translation.width
         let gain = fineAdjustment ? 0.1 : 1
+        var nextState = state
+        var nextFeedback = feedbackTime
+        var nextRate = autoScrollRate
+        var hitMinimumDuration = false
         if (current.target == .start || current.target == .end), current.zoomTravel > 0 {
-            let firstFingerX = current.lastFingerX
-            let distance = (translation.width - current.lastRawTranslationX) * gain
-            // UIKit normally supplies several coalesced pan updates. Sub-stepping a coarse
-            // update keeps zoom and trim independent of event sampling on long drags.
-            let steps = max(1, Int(ceil(abs(distance))))
-            var result = clip
-            for step in 1...steps {
-                let fingerX = firstFingerX + distance * CGFloat(step) / CGFloat(steps)
-                current.translation = CGSize(width: (fingerX - current.originX) / gain,
-                                             height: translation.height * CGFloat(step) / CGFloat(steps))
-                result = advanceZoomingHandle(&current, fingerX: fingerX, clip: result)
-            }
-            current.translation = translation
+            let fingerX = current.lastFingerX + (translation.width - current.lastRawTranslationX) * gain
+            current.translation = CGSize(width: (fingerX - current.originX) / gain, height: translation.height)
+            let result = advanceZoomingHandle(&current, state: &nextState, fingerX: fingerX, clip: clip,
+                                              feedbackTime: &nextFeedback, autoScrollRate: &nextRate,
+                                              hitMinimumDuration: &hitMinimumDuration)
             current.lastRawTranslationX = translation.width
             drag = current
+            publish(state: nextState, feedbackTime: nextFeedback, autoScrollRate: nextRate)
+            if hitMinimumDuration { showMinimumDurationNotice() }
             return result
         }
         current.translation = translation
         if current.target != .cover { current.secondsPerPoint = state.secondsPerPoint(width: current.width) }
         drag = current
-        return derive(clip)
+        let result = derive(clip, state: &nextState, drag: current, feedbackTime: &nextFeedback,
+                            autoScrollRate: &nextRate, hitMinimumDuration: &hitMinimumDuration)
+        publish(state: nextState, feedbackTime: nextFeedback, autoScrollRate: nextRate)
+        if hitMinimumDuration { showMinimumDurationNotice() }
+        return result
     }
 
-    /// Apply one small segment of a handle drag. Zoom is a continuous function of total travel,
+    /// Apply one handle drag update. Zoom is a continuous function of total travel,
     /// while each time delta uses the currently visible time scale and remains anchored to the
     /// real clip endpoint. The endpoint can move and the viewport can zoom in the same sample.
-    private func advanceZoomingHandle(_ drag: inout Drag, fingerX: CGFloat, clip: Clip) -> Clip {
-        let deltaX = fingerX - drag.lastFingerX
+    private func advanceZoomingHandle(_ drag: inout Drag, state: inout TimelineState,
+                                      fingerX: CGFloat, clip: Clip,
+                                      feedbackTime: inout Double?, autoScrollRate: inout Double,
+                                      hitMinimumDuration: inout Bool) -> Clip {
         let edgeTime = grabbedTime(for: drag.target, clip: clip)
-        let nextEdgeTime = edgeTime + deltaX * state.secondsPerPoint(width: drag.width)
+        let nextEdgeTime = edgeTime + progressiveTimeTravel(from: drag.lastFingerX, to: fingerX,
+                                                            drag: drag, duration: state.videoDuration)
         let travelled = abs(fingerX - drag.originX)
         let progress = min(1, travelled / drag.zoomTravel)
         let requestedZoom = drag.zoomStartScale * pow(drag.zoomTargetScale / drag.zoomStartScale, progress)
@@ -246,9 +273,9 @@ import SwiftUI
         drag.secondsPerPoint = state.secondsPerPoint(width: drag.width)
         drag.timeOffset = nextEdgeTime - state.time(at: fingerX, width: drag.width)
         drag.lastFingerX = fingerX
-        self.drag = drag
 
-        let result = derive(clip)
+        let result = derive(clip, state: &state, drag: drag, feedbackTime: &feedbackTime,
+                            autoScrollRate: &autoScrollRate, hitMinimumDuration: &hitMinimumDuration)
         let actualEdgeTime = grabbedTime(for: drag.target, clip: result)
         // Reanchor to the actual normalized result. Duration limits can change the other edge
         // during this same sample, which moves a narrow selection's separated grip cluster.
@@ -258,20 +285,37 @@ import SwiftUI
                                         stripWidth: drag.width)
         state.setViewportStart(actualEdgeTime - Double(actualAnchorX) * state.visibleDuration / Double(drag.width))
         drag.timeOffset = actualEdgeTime - state.time(at: fingerX, width: drag.width)
-        self.drag = drag
+        autoScrollRate = scrollRate(fingerX: drag.pointerX, width: drag.width, clip: result,
+                                    state: state, target: drag.target)
         return result
     }
 
     /// A finger parked in an edge zone scrolls the viewport beneath it, so one continuous drag can
     /// take a trim from 00:00 to the end of the source without releasing.
     func autoScroll(deltaTime: Double, clip: Clip) -> Clip? {
-        guard drag != nil, abs(autoScrollRate) > 0.0001 else { return nil }
-        guard state.pan(seconds: autoScrollRate * deltaTime * state.visibleDuration) != 0 else { return nil }
-        return derive(clip)
+        guard let current = drag, abs(autoScrollRate) > 0.0001 else { return nil }
+        var nextState = state
+        guard nextState.pan(seconds: autoScrollRate * deltaTime * nextState.visibleDuration) != 0 else { return nil }
+        var nextFeedback = feedbackTime
+        var nextRate = autoScrollRate
+        var hitMinimumDuration = false
+        let result = derive(clip, state: &nextState, drag: current, feedbackTime: &nextFeedback,
+                            autoScrollRate: &nextRate, hitMinimumDuration: &hitMinimumDuration)
+        publish(state: nextState, feedbackTime: nextFeedback, autoScrollRate: nextRate)
+        if hitMinimumDuration { showMinimumDurationNotice() }
+        return result
     }
 
-    private func derive(_ clip: Clip) -> Clip {
-        guard let drag else { return clip }
+    private func publish(state newState: TimelineState, feedbackTime newFeedback: Double?,
+                         autoScrollRate newRate: Double) {
+        if newFeedback != feedbackTime { feedbackTime = newFeedback }
+        if newRate != autoScrollRate { autoScrollRate = newRate }
+        if newState != state { state = newState }
+    }
+
+    private func derive(_ clip: Clip, state: inout TimelineState, drag: Drag,
+                        feedbackTime: inout Double?, autoScrollRate: inout Double,
+                        hitMinimumDuration: inout Bool) -> Clip {
         var result = clip
         switch drag.target {
         case .viewport:
@@ -295,7 +339,7 @@ import SwiftUI
             case .start:
                 let minimumDuration = min(0.1, state.videoDuration)
                 let latestStart = clip.end - minimumDuration
-                if time > latestStart + 0.000_001 { showMinimumDurationNotice() }
+                if time > latestStart + 0.000_001 { hitMinimumDuration = true }
                 result.start = min(latestStart, max(0, time))
                 if let maximum = drag.maxOutputDuration { result.start = max(result.start, clip.end - maximum * drag.speed) }
                 result.normalize(sourceDuration: state.videoDuration, speed: drag.speed, maxOutputDuration: drag.maxOutputDuration)
@@ -303,7 +347,7 @@ import SwiftUI
             case .end:
                 let minimumDuration = min(0.1, state.videoDuration)
                 let earliestEnd = clip.start + minimumDuration
-                if time < earliestEnd - 0.000_001 { showMinimumDurationNotice() }
+                if time < earliestEnd - 0.000_001 { hitMinimumDuration = true }
                 result.end = min(state.videoDuration, max(earliestEnd, time))
                 result.normalize(sourceDuration: state.videoDuration, speed: drag.speed, maxOutputDuration: drag.maxOutputDuration)
                 feedbackTime = result.end
@@ -316,7 +360,8 @@ import SwiftUI
                 feedbackTime = result.start
             case .viewport, .cover: break
             }
-            autoScrollRate = scrollRate(fingerX: drag.lastFingerX, width: drag.width, clip: result)
+            autoScrollRate = scrollRate(fingerX: drag.pointerX, width: drag.width, clip: result,
+                                        state: state, target: drag.target)
             produced = result
             return result
         }
@@ -334,16 +379,17 @@ import SwiftUI
     }
 
     /// Zero when the viewport is the whole source or the requested direction has no room left.
-    private func scrollRate(fingerX: CGFloat, width: CGFloat, clip: Clip) -> Double {
-        guard let drag, state.canScroll, drag.target == .start || drag.target == .end || drag.target == .selection else { return 0 }
+    private func scrollRate(fingerX: CGFloat, width: CGFloat, clip: Clip,
+                            state: TimelineState, target: Target) -> Double {
+        guard state.canScroll, target == .start || target == .end || target == .selection else { return 0 }
         let zone = min(56, max(24, width * 0.18))
         let x = min(max(fingerX, 0), width)
         if x < zone, state.visibleStart > 0,
-           !(drag.target == .start && clip.start <= 0) {
+           !(target == .start && clip.start <= 0) {
             return -pow(Double((zone - x) / zone), 2)
         }
         if x > width - zone, state.visibleEnd < state.videoDuration,
-           !(drag.target == .end && clip.end >= state.videoDuration) {
+           !(target == .end && clip.end >= state.videoDuration) {
             return pow(Double((x - (width - zone)) / zone), 2)
         }
         return 0

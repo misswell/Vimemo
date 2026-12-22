@@ -83,8 +83,12 @@ struct ImportedMovie: Transferable {
             errorMessage = "草稿库读取失败：\(error.localizedDescription)。原文件已保留为恢复副本。"
         }
         // Recovery copies may still refer to media that is absent from the current index.
-        if let files = try? FileManager.default.contentsOfDirectory(atPath: self.root.path),
-           files.contains(where: { $0.hasPrefix("library-recovery-") }) { cleanupAllowed = false }
+        if let files = try? FileManager.default.contentsOfDirectory(atPath: self.root.path) {
+            if files.contains(where: { $0.hasPrefix("library-recovery-") }) { cleanupAllowed = false }
+            if cleanupAllowed { recoverExports(files) }
+        } else {
+            cleanupAllowed = false
+        }
         cleanTemporaryFiles()
         if root == nil { cleanImportStaging() }
     }
@@ -139,8 +143,12 @@ struct ImportedMovie: Transferable {
     var storageDetail: String { LibraryStorage.usage(root: root, savedProjects: savedProjects) }
     func beginEditing(_ id: UUID) { editingIDs.insert(id) }
     func endEditing(_ id: UUID) {
-        editingIDs.remove(id)
-        discardUnsavedChanges(ids: [id])
+        endEditing(ids: [id])
+    }
+    func endEditing(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        editingIDs.subtract(ids)
+        discardUnsavedChanges(ids: ids)
         cleanTemporaryFiles()
     }
     func endWorkspaceSession() {
@@ -148,11 +156,12 @@ struct ImportedMovie: Transferable {
         cleanTemporaryFiles()
     }
     private func discardUnsavedChanges(ids: Set<UUID>) {
-        guard !savesDrafts else { persist(); return }
         saveTask?.cancel()
+        guard !savesDrafts else { persist(); return }
+        let saved = Dictionary(savedProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         projects = projects.compactMap { project in
             guard ids.contains(project.id) else { return project }
-            return savedProjects.first { $0.id == project.id }
+            return saved[project.id]
         }
         persist()
     }
@@ -184,6 +193,17 @@ struct ImportedMovie: Transferable {
         var values = URLResourceValues(); values.isExcludedFromBackup = temporary
         try? folder.setResourceValues(values)
     }
+    func updateExportSettings(_ selection: [VideoProject]) {
+        let settings = Dictionary(selection.map { ($0.id, $0.settings) }, uniquingKeysWith: { _, latest in latest })
+        var updated = projects
+        for index in updated.indices {
+            if let value = settings[updated[index].id] { updated[index].settings = value }
+        }
+        saveTask?.cancel()
+        projects = updated
+        persist()
+    }
+
     func update(_ project: VideoProject) {
         guard let index = projects.firstIndex(where: { $0.id == project.id }) else { return }
         projects[index] = project
@@ -241,7 +261,7 @@ struct ImportedMovie: Transferable {
                 let format: OutputFormat = number == 2 ? .video : .photo
                 let output = folder.appendingPathComponent(format == .video ? "output.mov" : "output.jpg")
                 try FileManager.default.copyItem(at: format == .video ? source : poster, to: output)
-                _ = record(ExportedMedia(directory: folder, urls: [output], thumbnailURL: thumbnail,
+                _ = try record(ExportedMedia(directory: folder, urls: [output], thumbnailURL: thumbnail,
                                          format: format, duration: 1), project: project, saved: false)
             }
         } catch { errorMessage = error.localizedDescription }
@@ -392,11 +412,74 @@ struct ImportedMovie: Transferable {
             throw MediaStageError(stage: stage, underlying: error)
         }
     }
-    func record(_ media: ExportedMedia, project: VideoProject, saved: Bool) -> ExportRecord {
+    // Reserve protection before encoding so even a full disk cannot leave an
+    // unindexed output eligible for orphan cleanup on the next launch.
+    private func pendingURL(_ folder: URL) -> URL {
+        root.appendingPathComponent("pending-export-\(folder.lastPathComponent).json")
+    }
+    func reserveExport(_ folder: URL) throws {
+        try Data().write(to: pendingURL(folder), options: .withoutOverwriting)
+    }
+    func discardReservation(_ folder: URL) {
+        try? FileManager.default.removeItem(at: pendingURL(folder))
+    }
+
+    private func recoverExports(_ names: [String]) {
+        var recovered = [URL]()
+        for name in names where name.hasPrefix("pending-export-") && name.hasSuffix(".json") {
+            let key = String(name.dropFirst("pending-export-".count).dropLast(5))
+            guard UUID(uuidString: key) != nil else { continue }
+            let folder = root.appendingPathComponent("Exports/\(key)", isDirectory: true)
+            let journal = pendingURL(folder)
+            let prefix = "Exports/\(key)/"
+            guard LibraryStorage.isOwned(journal, parent: root),
+                  LibraryStorage.isOwned(folder, parent: root.appendingPathComponent("Exports")),
+                  (try? journal.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  let data = try? Data(contentsOf: journal),
+                  let record = try? JSONDecoder().decode(ExportRecord.self, from: data),
+                  !record.files.isEmpty,
+                  (record.files + [record.thumbnailFilename]).allSatisfy({ path in
+                      let file = url(for: path)
+                      return path == prefix + file.lastPathComponent &&
+                          LibraryStorage.isOwned(file, parent: folder) &&
+                          (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                  }) else {
+                // Unknown or interrupted transaction. Never infer success or delete its media.
+                exportFolders.insert(folder)
+                continue
+            }
+            if !exports.contains(where: { $0.id == record.id }) { exports.insert(record, at: 0) }
+            recovered.append(folder)
+        }
+        if !recovered.isEmpty, persist() { recovered.forEach { discardReservation($0) } }
+    }
+
+    func makeRecord(_ media: ExportedMedia, project: VideoProject, saved: Bool) -> ExportRecord {
         func relative(_ url: URL) -> String { String(url.path.dropFirst(root.path.count + 1)) }
-        let record = ExportRecord(projectTitle: project.title, format: media.format, files: media.urls.map(relative), thumbnailFilename: relative(media.thumbnailURL), duration: media.duration, savedToPhotos: saved, originalDate: project.settings.preserveDate ? project.originalDate : nil, locationISO6709: project.settings.preserveLocation ? project.locationISO6709 : nil)
+        return ExportRecord(projectTitle: project.title, format: media.format, files: media.urls.map(relative), thumbnailFilename: relative(media.thumbnailURL), duration: media.duration, savedToPhotos: saved, originalDate: project.settings.preserveDate ? project.originalDate : nil, locationISO6709: project.settings.preserveLocation ? project.locationISO6709 : nil)
+    }
+
+    @discardableResult func journalExport(_ record: ExportRecord, folder: URL) -> Bool {
+        do {
+            try JSONEncoder().encode(record).write(to: pendingURL(folder), options: .atomic)
+            return true
+        } catch { return false }
+    }
+
+    func record(_ media: ExportedMedia, project: VideoProject, saved: Bool) throws -> ExportRecord {
+        try commitExport(makeRecord(media, project: project, saved: saved), folder: media.directory)
+    }
+
+    func commitExport(_ record: ExportRecord, folder: URL) throws -> ExportRecord {
+        let recoveryWritten = journalExport(record, folder: folder)
         exports.insert(record, at: 0)
-        persist()
+        guard persist() else {
+            exports.removeFirst()
+            throw StudioError.message(recoveryWritten
+                ? "作品索引写入失败。请检查可用空间，重新打开应用后将尝试恢复作品。"
+                : "作品索引和恢复记录均写入失败。请检查可用空间，作品文件尚未加入作品库。")
+        }
+        discardReservation(folder)
         return record
     }
     var diskUsage: String {
@@ -453,18 +536,24 @@ struct ImportedMovie: Transferable {
                     let folder = store.root.appendingPathComponent("Exports/\(UUID().uuidString)", isDirectory: true)
                     store.protectExportFolder(folder)
                     defer { store.releaseExportFolder(folder) }
+                    try store.reserveExport(folder)
+                    var encoded = false
+                    defer { if !encoded { store.discardReservation(folder) } }
                     let media = try await exporter.export(source: store.url(for: project.filename), project: project, clip: clip, directory: folder) { [weak self] fraction in
                         Task { @MainActor in self?.progress = (Double(index) + fraction) / Double(entries.count) }
                     }
-                    var saved = false
+                    encoded = true
+                    var record = store.makeRecord(media, project: project, saved: false)
                     if saveToPhotos {
-                        do { try await exporter.saveToPhotos(media, project: project); saved = true }
+                        // Photos may suspend for permission or outlive our background task.
+                        store.journalExport(record, folder: folder)
+                        do { try await exporter.saveToPhotos(media, project: project); record.savedToPhotos = true }
                         catch {
                             DiagnosticLog.shared.record("photos.save-failed", "format=\(media.format.rawValue)", error: error)
                             saveFailures.append(error.localizedDescription)
                         }
                     }
-                    self.completed.append(store.record(media, project: project, saved: saved))
+                    self.completed.append(try store.commitExport(record, folder: folder))
                 }
                 self.progress = 1
                 self.status = "已制作 \(self.completed.count) 个作品"
