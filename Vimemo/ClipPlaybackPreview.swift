@@ -146,7 +146,9 @@ struct EnlargedClipPreview: View {
         NavigationStack {
             GeometryReader { geometry in
                 let dimensions = MediaProcessor.dimensions(CGSize(width: selection.project.width, height: selection.project.height), settings: selection.project.settings)
-                let scale = min((geometry.size.width - 32) / dimensions.width, (geometry.size.height - 32) / dimensions.height)
+                // The full-screen transition can propose zero size before the first layout.
+                let scale = max(0, min((geometry.size.width - 32) / dimensions.width,
+                                       (geometry.size.height - 32) / dimensions.height))
                 ClipPlaybackPreview(project: selection.project, clip: selection.clip, autoplay: true, identifier: "expandedClipPreview")
                     .frame(width: dimensions.width * scale, height: dimensions.height * scale)
                     .clipShape(RoundedRectangle(cornerRadius: 16))

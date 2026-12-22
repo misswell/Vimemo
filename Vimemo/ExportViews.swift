@@ -27,6 +27,7 @@ struct ExportSheet: View {
     @Environment(\.dismiss) private var dismiss
     let projects: [VideoProject]
     @State private var format: OutputFormat
+    @State private var videoFrameRate: VideoFrameRate
     @State private var gifSize: GIFSize
     @State private var gifFrameRate: GIFFrameRate
     @State private var quality: ExportQuality
@@ -45,21 +46,61 @@ struct ExportSheet: View {
         let settings = projects.first?.settings ?? EditSettings()
         _format = State(initialValue: settings.format)
         _quality = State(initialValue: settings.quality)
+        _videoFrameRate = State(initialValue: settings.videoFrameRate ?? .thirty)
         _gifSize = State(initialValue: settings.effectiveGIFSize)
         _gifFrameRate = State(initialValue: settings.effectiveGIFFrameRate)
         _preserveDate = State(initialValue: projects.count > 1 ? .perProject : (settings.preserveDate ? .keep : .remove))
         _preserveLocation = State(initialValue: projects.count > 1 ? .perProject : (settings.preserveLocation ? .keep : .remove))
     }
     private var count: Int { projects.reduce(0) { $0 + $1.clips.count } }
-    private var previewSelections: [ClipPreviewSelection] {
-        projects.flatMap { original in
+    // Only apply controls visible for this format. In a batch, hidden preferences
+    // such as another draft's GIF frame rate must survive a MOV export.
+    private var configuredProjects: [VideoProject] {
+        projects.map { original in
             var project = original
             project.settings.format = format
-            project.settings.quality = quality
-            project.settings.gifSize = gifSize
-            project.settings.gifFrameRate = gifFrameRate
-            return project.clips.map { ClipPreviewSelection(project: project, clip: $0) }
+            if format == .gif {
+                project.settings.gifSize = gifSize
+                project.settings.gifFrameRate = gifFrameRate
+            } else {
+                project.settings.quality = quality
+                if format == .video { project.settings.videoFrameRate = videoFrameRate }
+            }
+            project.settings.applyExportMetadata(date: preserveDate, location: preserveLocation)
+            return project
         }
+    }
+
+    private var previewSelections: [ClipPreviewSelection] {
+        configuredProjects.flatMap { project in
+            project.clips.map { ClipPreviewSelection(project: project, clip: $0) }
+        }
+    }
+
+    private var exportSummary: some View {
+        HStack(spacing: 8) {
+            Text(format == .gif ? "GIF · \(gifSize.title)" : "\(format.title) · \(quality.title)")
+            if format == .gif || format == .video {
+                Menu {
+                    if format == .gif {
+                        Picker("GIF 帧率", selection: $gifFrameRate) {
+                            ForEach(GIFFrameRate.allCases) { Text($0.title).tag($0) }
+                        }
+                    } else {
+                        Picker("视频帧率", selection: $videoFrameRate) {
+                            ForEach(VideoFrameRate.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(format == .gif ? gifFrameRate.title : videoFrameRate.title)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    }.foregroundStyle(StudioTheme.accent).frame(minHeight: 44).contentShape(Rectangle())
+                }.accessibilityIdentifier("exportFrameRateMenu")
+            } else if format == .livePhoto {
+                Text("· 30 帧/秒")
+            }
+        }.font(.caption.monospacedDigit()).foregroundStyle(StudioTheme.secondary)
     }
 
     var body: some View {
@@ -83,8 +124,7 @@ struct ExportSheet: View {
             .safeAreaInset(edge: .bottom) {
                 if !started {
                     VStack(spacing: 9) {
-                        Text(format == .gif ? "GIF · \(gifSize.title) · \(gifFrameRate.title)" : "\(format.title) · \(quality.title)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(StudioTheme.secondary)
+                        exportSummary
                         PrimaryButton(title: "\(saveToPhotos ? "制作并保存" : "制作文件") · \(count) 个作品", symbol: format.symbol) { start() }
                             .disabled(count == 0 || coordinator.running)
                     }.padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
@@ -162,7 +202,7 @@ struct ExportSheet: View {
                                 }
                             }
                         }
-                        SectionLabel(title: "GIF 帧率")
+                        SectionLabel(title: "GIF 帧率", detail: gifFrameRate.title)
                         StudioGlassGroup(spacing: 8) {
                             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
                                 ForEach(GIFFrameRate.allCases) { item in
@@ -172,7 +212,7 @@ struct ExportSheet: View {
                                 }
                             }
                         }
-                        Text("尺寸越大、帧率越高，文件越大，制作时间越长。低帧率适合轻量分享，高帧率播放更流畅。")
+                        Text("帧率越高，文件通常越大。GIF 以百分之一秒记录每帧时长，播放速度可能因播放器而异。")
                             .font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
                     }
                 }
@@ -185,7 +225,19 @@ struct ExportSheet: View {
                                 ForEach(ExportQuality.allCases) { item in PillButton(title: item.title, selected: quality == item) { quality = item } }
                             }
                         }
-                        Text("原始尺寸最大边长 4096 像素；1080p / 720p 的最大边长为 1920 / 1280 像素。").font(.system(size: 11)).foregroundStyle(StudioTheme.secondary)
+                        Text("原始尺寸最长边为 4096 像素，1080p 和 720p 分别为 1920 和 1280 像素。").font(.caption2).foregroundStyle(StudioTheme.secondary)
+                        if format == .video {
+                            SectionLabel(title: "视频帧率", detail: videoFrameRate.title)
+                            StudioGlassGroup(spacing: 8) {
+                                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
+                                    ForEach(VideoFrameRate.allCases) { item in
+                                        PillButton(title: item.title, selected: videoFrameRate == item) { videoFrameRate = item }
+                                            .accessibilityIdentifier("videoFPS\(item.rawValue)")
+                                    }
+                                }
+                            }
+                            Text("高于原片帧率时会重复画面，不会生成新的动作细节。").font(.caption2).foregroundStyle(StudioTheme.secondary)
+                        }
                     }
                 }
             }
@@ -247,7 +299,7 @@ struct ExportSheet: View {
                 StudioCard {
                     VStack(spacing: 22) {
                         Image(systemName: format.symbol).font(.system(size: 45, weight: .ultraLight)).foregroundStyle(StudioTheme.accent)
-                        Text("把片刻，留成实况。").font(.title3.bold())
+                        Text("正在制作\(format.title)").font(.title3.bold())
                         ProgressView(value: coordinator.progress).tint(StudioTheme.accent)
                         Text("\(Int(coordinator.progress * 100))%").font(.system(size: 28, weight: .light, design: .monospaced))
                         Text(coordinator.status).font(.caption).foregroundStyle(StudioTheme.secondary)
@@ -273,6 +325,10 @@ struct ExportSheet: View {
                         Image(systemName: record.format.symbol).foregroundStyle(StudioTheme.accent)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(record.projectTitle).font(.system(size: 13, weight: .medium))
+                            if let details = record.details {
+                                Text(details.summary).font(.caption.monospacedDigit())
+                                    .accessibilityIdentifier("exportDetails")
+                            }
                             Text(record.savedToPhotos ? "已保存到照片图库及本机" : "已保存到本机作品").font(.caption).foregroundStyle(StudioTheme.secondary)
                         }
                         Spacer()
@@ -291,14 +347,7 @@ struct ExportSheet: View {
         guard !ExportAccess.requiresUnlimited(projects, format: format) || purchases.hasUnlimited else {
             showPurchase = true; return
         }
-        var projects = self.projects
-        for index in projects.indices {
-            projects[index].settings.format = format
-            projects[index].settings.quality = quality
-            projects[index].settings.gifSize = gifSize
-            projects[index].settings.gifFrameRate = gifFrameRate
-            projects[index].settings.applyExportMetadata(date: preserveDate, location: preserveLocation)
-        }
+        let projects = configuredProjects
         store.updateExportSettings(projects)
         started = coordinator.start(projects: projects, store: store, saveToPhotos: saveToPhotos, purchases: purchases)
         if !started && ExportAccess.requiresUnlimited(projects) { showPurchase = true }

@@ -22,6 +22,23 @@ import UIKit
             UIColor.orange.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
         }
     }
+    func testFormatDefaultsOnlyApplyToNewImports() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        let first = try await store.importVideo(source, title: "First")
+        defaults.set("gif", forKey: "defaultFormat")
+        defaults.set(480, forKey: "defaultGIFSize")
+        defaults.set(25, forKey: "defaultGIFFrameRate")
+        defaults.set(60, forKey: "defaultVideoFrameRate")
+        let second = try await store.importVideo(source, title: "Second")
+        XCTAssertEqual(second.settings.format, .gif)
+        XCTAssertEqual(second.settings.effectiveGIFSize, .medium)
+        XCTAssertEqual(second.settings.effectiveGIFFrameRate.rawValue, 25)
+        XCTAssertEqual(second.settings.videoFrameRate?.rawValue, 60)
+        let restored = ProjectStore(root: root, defaults: defaults)
+        XCTAssertEqual(restored.projects.first(where: { $0.id == first.id })?.settings, first.settings)
+        XCTAssertEqual(restored.projects.first(where: { $0.id == second.id })?.settings, second.settings)
+    }
+
     func testDefaultSavingAndDisabledEditsPreserveExistingDraft() async throws {
         let store = ProjectStore(root: root, defaults: defaults)
         XCTAssertTrue(store.savesDrafts)

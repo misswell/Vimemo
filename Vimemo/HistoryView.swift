@@ -113,6 +113,9 @@ struct ExportDetailView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(record.projectTitle).font(.title3.bold())
                             Label(record.format.title, systemImage: record.format.symbol).font(.subheadline).foregroundStyle(StudioTheme.accent)
+                            if let details = record.details {
+                                Text(details.summary).font(.subheadline.monospacedDigit())
+                            }
                             Text("\(record.createdAt.formatted()) · \(String(format: "%.2f", record.duration)) 秒").font(.caption).foregroundStyle(StudioTheme.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         PrimaryButton(title: "分享 / 存储到文件", symbol: "square.and.arrow.up") { sharing = true }

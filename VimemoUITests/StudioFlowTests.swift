@@ -877,6 +877,28 @@ final class StudioFlowTests: XCTestCase {
         XCTAssertEqual(result, .completed, "Expected selected format " + title)
     }
 
+    @MainActor func testMOVQuickFrameRateExport() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--test-library", UUID().uuidString, "--demo-editor", "-unlimitedDuration", "NO"]
+        app.launch()
+        XCTAssertTrue(app.buttons["makeLivePhotos"].waitForExistence(timeout: 12))
+        app.buttons["makeLivePhotos"].tap()
+        selectExportFormat(app, title: "视频")
+        let menu = app.buttons["exportFrameRateMenu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        menu.tap()
+        let rate = app.buttons["25 帧/秒"].firstMatch
+        XCTAssertTrue(rate.waitForExistence(timeout: 5))
+        rate.tap()
+        let local = app.buttons["本机作品 / 分享文件"]
+        scrollExport(app, to: local)
+        local.tap()
+        app.buttons["制作文件 · 1 个作品"].tap()
+        let details = app.staticTexts["exportDetails"]
+        XCTAssertTrue(details.waitForExistence(timeout: 35))
+        XCTAssertTrue(details.label.contains("25 帧/秒 · 75 帧"), details.label)
+    }
+
     @MainActor func testGIFOptionsExportAndRestoreDraft() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--test-library", UUID().uuidString, "--demo-editor", "-unlimitedDuration", "NO"]
@@ -911,6 +933,7 @@ final class StudioFlowTests: XCTestCase {
         assertContained(surface.frame, in: canvas.frame)
         XCTAssertEqual(surface.frame.width / surface.frame.height, 0.75, accuracy: 0.08,
                        "The native GIF view must retain the exported cover's portrait aspect ratio.")
+        XCTAssertTrue(app.staticTexts["exportDetails"].label.contains("360 × 480 · 24 帧/秒 · 72 帧"))
         screenshot(app, name: "16-gif-result")
         app.terminate()
         app.launch()

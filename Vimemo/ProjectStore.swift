@@ -393,7 +393,11 @@ struct ImportedMovie: Transferable {
             let unlimitedDuration = UserDefaults.standard.bool(forKey: "unlimitedDuration")
             let end = unlimitedDuration ? duration : min(3, duration)
             var project = VideoProject(id: id, title: title ?? "视频 · \(Date().formatted(.dateTime.month().day().hour().minute()))", filename: filename, thumbnailFilename: thumbnailFilename, duration: duration, width: abs(oriented.width), height: abs(oriented.height), frameRate: Double(frameRate), originalDate: date, locationISO6709: location, clips: [Clip(start: 0, end: end, cover: end / 2)])
-            project.settings.quality = ExportQuality(rawValue: UserDefaults.standard.string(forKey: "defaultQuality") ?? "") ?? .high
+            project.settings.format = OutputFormat(rawValue: defaults.string(forKey: "defaultFormat") ?? "") ?? .livePhoto
+            project.settings.gifSize = GIFSize(rawValue: defaults.integer(forKey: "defaultGIFSize"))
+            project.settings.gifFrameRate = GIFFrameRate(rawValue: defaults.integer(forKey: "defaultGIFFrameRate"))
+            project.settings.videoFrameRate = VideoFrameRate(rawValue: defaults.integer(forKey: "defaultVideoFrameRate"))
+            project.settings.quality = ExportQuality(rawValue: defaults.string(forKey: "defaultQuality") ?? "") ?? .high
             project.settings.preserveDate = UserDefaults.standard.object(forKey: "defaultPreserveDate") as? Bool ?? true
             project.settings.preserveLocation = UserDefaults.standard.bool(forKey: "defaultPreserveLocation")
             project.settings.unlimitedDuration = unlimitedDuration
@@ -456,7 +460,7 @@ struct ImportedMovie: Transferable {
 
     func makeRecord(_ media: ExportedMedia, project: VideoProject, saved: Bool) -> ExportRecord {
         func relative(_ url: URL) -> String { String(url.path.dropFirst(root.path.count + 1)) }
-        return ExportRecord(projectTitle: project.title, format: media.format, files: media.urls.map(relative), thumbnailFilename: relative(media.thumbnailURL), duration: media.duration, savedToPhotos: saved, originalDate: project.settings.preserveDate ? project.originalDate : nil, locationISO6709: project.settings.preserveLocation ? project.locationISO6709 : nil)
+        return ExportRecord(projectTitle: project.title, format: media.format, files: media.urls.map(relative), thumbnailFilename: relative(media.thumbnailURL), duration: media.duration, details: media.details, savedToPhotos: saved, originalDate: project.settings.preserveDate ? project.originalDate : nil, locationISO6709: project.settings.preserveLocation ? project.locationISO6709 : nil)
     }
 
     @discardableResult func journalExport(_ record: ExportRecord, folder: URL) -> Bool {

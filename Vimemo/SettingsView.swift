@@ -5,7 +5,11 @@ struct SettingsView: View {
     @EnvironmentObject private var purchases: PurchaseStore
     @AppStorage("appearance", store: AppAppearance.preferences) private var appearance = AppAppearance.system.rawValue
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("defaultQuality") private var quality = ExportQuality.high.rawValue
+    @AppStorage("defaultFormat", store: AppAppearance.preferences) private var format = OutputFormat.livePhoto.rawValue
+    @AppStorage("defaultGIFSize", store: AppAppearance.preferences) private var gifSize = GIFSize.standard.rawValue
+    @AppStorage("defaultGIFFrameRate", store: AppAppearance.preferences) private var gifFPS = GIFFrameRate.twelve.rawValue
+    @AppStorage("defaultVideoFrameRate", store: AppAppearance.preferences) private var videoFPS = VideoFrameRate.thirty.rawValue
+    @AppStorage("defaultQuality", store: AppAppearance.preferences) private var quality = ExportQuality.high.rawValue
     @AppStorage("defaultPreserveDate") private var preserveDate = true
     @AppStorage("defaultPreserveLocation") private var preserveLocation = false
     @AppStorage("unlimitedDuration") private var unlimitedDuration = false
@@ -53,6 +57,32 @@ struct SettingsView: View {
                 Text("仅超过 3 秒的动态导出需要购买。3 秒内导出、静态照片和全部编辑功能免费。开启后可选择整段视频；关闭后超过 3 秒的片段缩短到 3 秒。系统实况播放与动态壁纸效果由 iOS 决定。")
             }
             Section("新视频的默认设置") {
+                NavigationLink {
+                    Form {
+                        Section("新视频的输出格式") {
+                            Picker("默认格式", selection: $format) {
+                                ForEach(OutputFormat.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                        }
+                        Section("GIF 动图") {
+                            Picker("最大边长", selection: $gifSize) {
+                                ForEach(GIFSize.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                            Picker("GIF 帧率", selection: $gifFPS) {
+                                ForEach(GIFFrameRate.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                        }
+                        Section {
+                            Picker("视频帧率", selection: $videoFPS) {
+                                ForEach(VideoFrameRate.allCases) { Text($0.title).tag($0.rawValue) }
+                            }
+                        } header: { Text("MOV 视频") } footer: {
+                            Text("实况照片固定为 30 帧/秒。修改默认值只影响新导入的视频，已有草稿保留各自的设置。")
+                        }
+                    }.navigationTitle("格式与帧率").navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    LabeledContent("格式与帧率", value: (OutputFormat(rawValue: format) ?? .livePhoto).title)
+                }
                 Picker("输出尺寸", selection: $quality) {
                     ForEach(ExportQuality.allCases) { Text($0.title).tag($0.rawValue) }
                 }

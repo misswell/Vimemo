@@ -35,7 +35,17 @@ enum GIFSize: Int, Codable, CaseIterable, Identifiable {
 }
 
 enum GIFFrameRate: Int, Codable, CaseIterable, Identifiable {
-    case five = 5, ten = 10, twelve = 12, fifteen = 15, twenty = 20, twentyFour = 24, thirty = 30
+    case five = 5, eight = 8, ten = 10, twelve = 12, fifteen = 15, twenty = 20, twentyFour = 24, twentyFive = 25, thirty = 30
+    var id: Int { rawValue }
+    var title: String { "\(rawValue) 帧/秒" }
+
+    func frameCount(duration: Double) -> Int {
+        max(1, Int(ceil(duration * Double(rawValue) - 1e-9)))
+    }
+}
+
+enum VideoFrameRate: Int, Codable, CaseIterable, Identifiable {
+    case twentyFour = 24, twentyFive = 25, thirty = 30, fifty = 50, sixty = 60
     var id: Int { rawValue }
     var title: String { "\(rawValue) 帧/秒" }
 }
@@ -76,6 +86,8 @@ struct EditSettings: Codable, Equatable {
     var cropZoom: Double? = nil
     var effectiveCropZoom: Double { Self.clampedCropZoom(cropZoom ?? 1) }
     static func clampedCropZoom(_ value: Double) -> Double { value.isFinite ? min(4, max(1, value)) : 1 }
+    var videoFrameRate: VideoFrameRate? = nil
+    var effectiveVideoFrameRate: VideoFrameRate { format == .video ? (videoFrameRate ?? .thirty) : .thirty }
     var gifSize: GIFSize? = nil
     var gifFrameRate: GIFFrameRate? = nil
     var effectiveGIFSize: GIFSize { gifSize ?? .standard }
@@ -102,6 +114,19 @@ struct VideoProject: Codable, Identifiable {
     var sizeLabel: String { "\(Int(width)) × \(Int(height))" }
 }
 
+struct ExportDetails: Codable, Equatable {
+    let width: Int
+    let height: Int
+    var targetFPS: Int?
+    var frameCount: Int?
+
+    var summary: String {
+        let size = "\(width) × \(height)"
+        guard let targetFPS, let frameCount else { return size }
+        return "\(size) · \(targetFPS) 帧/秒 · \(frameCount) 帧"
+    }
+}
+
 struct ExportRecord: Codable, Identifiable {
     var id = UUID()
     var projectTitle: String
@@ -110,6 +135,7 @@ struct ExportRecord: Codable, Identifiable {
     var files: [String]
     var thumbnailFilename: String
     var duration: Double
+    var details: ExportDetails? = nil
     var savedToPhotos = false
     var originalDate: Date? = nil
     var locationISO6709: String? = nil

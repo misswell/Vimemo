@@ -44,7 +44,14 @@ final class GIFExportTests: XCTestCase {
         let output = try await LivePhotoExporter().export(source: sourceURL, project: project, clip: project.clips[0], directory: outputDirectory, progress: progress)
         XCTAssertEqual(output.urls.map(\.pathExtension), ["gif"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.directory.appendingPathComponent("motion.mov").path))
-        return (output, try XCTUnwrap(CGImageSourceCreateWithURL(output.urls[0] as CFURL, nil)))
+        let gif = try XCTUnwrap(CGImageSourceCreateWithURL(output.urls[0] as CFURL, nil))
+        let details = try XCTUnwrap(output.details)
+        XCTAssertEqual(details.targetFPS, project.settings.effectiveGIFFrameRate.rawValue)
+        XCTAssertEqual(details.frameCount, CGImageSourceGetCount(gif))
+        let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gif, 0, nil))
+        XCTAssertEqual(details.width, frame.width)
+        XCTAssertEqual(details.height, frame.height)
+        return (output, gif)
     }
 
     private final class ProgressProbe: @unchecked Sendable {
@@ -191,6 +198,8 @@ final class GIFExportTests: XCTestCase {
         var dictionary = try XCTUnwrap(JSONSerialization.jsonObject(with: oldData) as? [String: Any])
         dictionary.removeValue(forKey: "gifSize"); dictionary.removeValue(forKey: "gifFrameRate")
         let restored = try JSONDecoder().decode(EditSettings.self, from: JSONSerialization.data(withJSONObject: dictionary))
+        XCTAssertNil(restored.videoFrameRate)
+        XCTAssertEqual(restored.effectiveVideoFrameRate, .thirty)
         XCTAssertEqual(restored.effectiveGIFSize, .standard)
         XCTAssertEqual(restored.effectiveGIFFrameRate, .twelve)
         for size in GIFSize.allCases {

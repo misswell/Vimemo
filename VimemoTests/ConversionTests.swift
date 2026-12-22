@@ -223,6 +223,53 @@ final class ConversionTests: XCTestCase {
         }
     }
 
+    func testLivePhotoKeepsThirtyFramesPerSecond() throws {
+        var settings = EditSettings()
+        settings.format = .livePhoto
+        settings.videoFrameRate = try XCTUnwrap(VideoFrameRate(rawValue: 60))
+        XCTAssertEqual(settings.effectiveVideoFrameRate.rawValue, 30)
+    }
+
+    func testVideoExportFrameRates() async throws {
+        let rawValues: [Int] = VideoFrameRate.allCases.map(\.rawValue)
+        XCTAssertEqual(rawValues, [24, 25, 30, 50, 60])
+        for rate in VideoFrameRate.allCases {
+            var project = project()
+            project.settings.format = .video; project.settings.videoFrameRate = rate
+            project.clips[0] = Clip(start: 1, end: 2, cover: 1.5)
+            XCTAssertEqual(project.settings.effectiveVideoFrameRate.rawValue, rate.rawValue)
+            let output = try await LivePhotoExporter().export(source: source, project: project, clip: project.clips[0], directory: folder.appendingPathComponent("VideoRate-\(rate.rawValue)")) { _ in }
+            XCTAssertEqual(output.urls.count, 1)
+            let movie = AVURLAsset(url: output.urls[0])
+            let tracks = try await movie.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let fps = Double(rate.rawValue)
+            let nominal = try await track.load(.nominalFrameRate)
+            XCTAssertEqual(Double(nominal), fps, accuracy: 0.5, "\(rate.rawValue) fps track")
+            let duration = try await movie.load(.duration).seconds
+            XCTAssertEqual(duration, 1, accuracy: 0.05)
+            let reader = try AVAssetReader(asset: movie)
+            let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            reader.add(readerOutput)
+            XCTAssertTrue(reader.startReading())
+            var times: [Double] = []
+            while let sample = readerOutput.copyNextSampleBuffer() {
+                guard CMSampleBufferGetImageBuffer(sample) != nil else { continue }
+                times.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            }
+            XCTAssertEqual(reader.status, .completed)
+            XCTAssertEqual(times.count, rate.rawValue)
+            XCTAssertEqual(output.details?.frameCount, times.count)
+            XCTAssertEqual(output.details?.targetFPS, rate.rawValue)
+            XCTAssertEqual(try XCTUnwrap(times.first), 0, accuracy: 0.01)
+            for (previous, next) in zip(times, times.dropFirst()) {
+                XCTAssertEqual(next - previous, 1 / fps, accuracy: 0.005, "\(rate.rawValue) fps timestamps")
+            }
+        }
+    }
+
     @MainActor func testPreviewMatchesExportGeometryAndColor() async throws {
         var settings = EditSettings()
         settings.rotation = 1; settings.mirrored = true; settings.ratio = .landscape

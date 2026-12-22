@@ -11,6 +11,7 @@ struct ExportedMedia {
     let thumbnailURL: URL
     let format: OutputFormat
     let duration: Double
+    var details: ExportDetails? = nil
 }
 
 actor LivePhotoExporter {
@@ -41,9 +42,11 @@ actor LivePhotoExporter {
                 completed = true
                 DiagnosticLog.shared.record("export.completed", "op=\(operation) photo")
                 progress(1)
-                return ExportedMedia(directory: directory, urls: [thumbnail], thumbnailURL: thumbnail, format: .photo, duration: 0)
+                return ExportedMedia(directory: directory, urls: [thumbnail], thumbnailURL: thumbnail, format: .photo, duration: 0,
+                                     details: ExportDetails(width: coverImage.width, height: coverImage.height))
             }
             let duration = clip.duration / settings.speed
+            let details: ExportDetails
             var urls: [URL]
             if settings.format == .gif {
                 stage = "编码 GIF"
@@ -51,6 +54,17 @@ actor LivePhotoExporter {
                 DiagnosticLog.shared.record("export.stage", "op=\(operation) gif")
                 try await writeGIF(source: source, clip: clip, settings: settings, url: gif, duration: duration, progress: progress)
                 try Task.checkCancellation()
+                // Read only the header and index. Do not decode the frames again.
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let result = CGImageSourceCreateWithURL(gif as CFURL, options),
+                      CGImageSourceGetCount(result) == settings.effectiveGIFFrameRate.frameCount(duration: duration),
+                      let properties = CGImageSourceCopyPropertiesAtIndex(result, 0, options) as? [String: Any],
+                      let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+                      let height = properties[kCGImagePropertyPixelHeight as String] as? Int else {
+                    throw StudioError.message("GIF 帧数或尺寸校验失败，请重试。")
+                }
+                details = ExportDetails(width: width, height: height, targetFPS: settings.effectiveGIFFrameRate.rawValue,
+                                        frameCount: CGImageSourceGetCount(result))
                 urls = [gif]
             } else {
                 let asset = AVURLAsset(url: source)
@@ -60,14 +74,15 @@ actor LivePhotoExporter {
                 let movie = directory.appendingPathComponent("motion.mov")
                 stage = "转换视频"
                 DiagnosticLog.shared.record("export.stage", "op=\(operation) movie")
-                try await writeMovie(composition: composition, geometry: geometry, url: movie, settings: settings, identifier: settings.format == .livePhoto ? identifier : nil, coverTime: (clip.cover - clip.start) / settings.speed, duration: duration, project: project, progress: progress)
+                geometry.frameDuration = CMTime(value: 1, timescale: CMTimeScale(settings.effectiveVideoFrameRate.rawValue))
+                details = try await writeMovie(composition: composition, geometry: geometry, url: movie, settings: settings, identifier: settings.format == .livePhoto ? identifier : nil, coverTime: (clip.cover - clip.start) / settings.speed, duration: duration, project: project, progress: progress)
                 try Task.checkCancellation()
                 urls = settings.format == .livePhoto ? [thumbnail, movie] : [movie]
             }
             completed = true
             DiagnosticLog.shared.record("export.completed", "op=\(operation)")
             progress(1)
-            return ExportedMedia(directory: directory, urls: urls, thumbnailURL: thumbnail, format: settings.format, duration: duration)
+            return ExportedMedia(directory: directory, urls: urls, thumbnailURL: thumbnail, format: settings.format, duration: duration, details: details)
         } catch is CancellationError {
             DiagnosticLog.shared.record("export.cancelled", "op=\(operation) stage=\(stage)")
             throw CancellationError()
@@ -98,7 +113,8 @@ actor LivePhotoExporter {
         guard CGImageDestinationFinalize(destination) else { throw StudioError.message("封面照片写入失败。") }
     }
 
-    private func writeMovie(composition: AVAsset, geometry: AVVideoComposition, url: URL, settings: EditSettings, identifier: String?, coverTime: Double, duration: Double, project: VideoProject, progress: @escaping @Sendable (Double) -> Void) async throws {
+    private func writeMovie(composition: AVAsset, geometry: AVVideoComposition, url: URL, settings: EditSettings, identifier: String?, coverTime: Double, duration: Double, project: VideoProject, progress: @escaping @Sendable (Double) -> Void) async throws -> ExportDetails {
+        let fps = settings.effectiveVideoFrameRate.rawValue
         let reader = try AVAssetReader(asset: composition)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         let tracks = try await composition.loadTracks(withMediaType: .video)
@@ -116,7 +132,7 @@ actor LivePhotoExporter {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
             ],
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(2_000_000, Int(size.width * size.height * 5)), AVVideoExpectedSourceFrameRateKey: 30, AVVideoMaxKeyFrameIntervalKey: 30]
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(2_000_000, Int(size.width * size.height * 5)), AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalKey: fps]
         ])
         videoInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height), kCVPixelBufferIOSurfacePropertiesKey as String: [:]])
@@ -195,6 +211,13 @@ actor LivePhotoExporter {
             guard metadataAdaptor.append(group) else { throw writer.error ?? StudioError.message("实况照片标记写入失败。") }
             metadataInput?.markAsFinished()
         }
+        // AVFoundation can skip identical composition frames when upsampling.
+        // Schedule MOV samples on an explicit clock, retaining only one rendered
+        // buffer and one lookahead. Live Photo keeps the original paired timing.
+        let fixedRate = settings.format == .video
+        let endTime = CMTime(seconds: duration, preferredTimescale: 600)
+        var pending = videoOutput.copyNextSampleBuffer()
+        var rendered: CVPixelBuffer?
         var videoDone = false, audioDone = audioInput == nil
         phase = "samples"
         var lastProgress = Date()
@@ -209,14 +232,26 @@ actor LivePhotoExporter {
             }
             var madeProgress = false
             if !videoDone, videoInput.isReadyForMoreMediaData {
-                if let sample = videoOutput.copyNextSampleBuffer(), let sourceBuffer = CMSampleBufferGetImageBuffer(sample) {
-                    guard let pool = adaptor.pixelBufferPool else { throw StudioError.message("无法分配视频缓存。") }
-                    var buffer: CVPixelBuffer?
-                    guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess, let buffer else { throw StudioError.message("可用内存不足，请降低导出尺寸。") }
-                    let image = MediaProcessor.filtered(CIImage(cvPixelBuffer: sourceBuffer), settings: settings)
-                    // Render into the transfer function declared by the H.264 stream.
-                    MediaProcessor.context.render(image, to: buffer, bounds: CGRect(origin: .zero, size: size), colorSpace: MediaProcessor.videoColorSpace)
-                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
+                let tick = CMTime(value: CMTimeValue(frameCount), timescale: CMTimeScale(fps))
+                if fixedRate ? tick < endTime : pending != nil {
+                    let time = fixedRate ? tick : pending.map { CMSampleBufferGetPresentationTimeStamp($0) } ?? tick
+                    var sourceBuffer: CVPixelBuffer?
+                    while let sample = pending {
+                        if fixedRate, (rendered != nil || sourceBuffer != nil),
+                           CMSampleBufferGetPresentationTimeStamp(sample) > tick { break }
+                        if let image = CMSampleBufferGetImageBuffer(sample) { sourceBuffer = image }
+                        pending = videoOutput.copyNextSampleBuffer()
+                        if !fixedRate { break }
+                    }
+                    if let sourceBuffer {
+                        guard let pool = adaptor.pixelBufferPool else { throw StudioError.message("无法分配视频缓存。") }
+                        var next: CVPixelBuffer?
+                        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &next) == kCVReturnSuccess, let next else { throw StudioError.message("可用内存不足，请降低导出尺寸。") }
+                        let image = MediaProcessor.filtered(CIImage(cvPixelBuffer: sourceBuffer), settings: settings)
+                        MediaProcessor.context.render(image, to: next, bounds: CGRect(origin: .zero, size: size), colorSpace: MediaProcessor.videoColorSpace)
+                        rendered = next
+                    }
+                    guard let buffer = rendered else { throw reader.error ?? StudioError.message("无法读取视频画面。") }
                     guard adaptor.append(buffer, withPresentationTime: time) else { throw writer.error ?? StudioError.message("视频帧写入失败。") }
                     frameCount += 1
                     if frameCount == 1 { DiagnosticLog.shared.record("movie.first-frame", "time=\(time.seconds)") }
@@ -234,12 +269,13 @@ actor LivePhotoExporter {
             else { try await Task.sleep(for: .milliseconds(2)) }
         }
         guard reader.status != .failed else { throw reader.error ?? StudioError.message("视频读取失败。") }
-        writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 600))
+        writer.endSession(atSourceTime: endTime)
         phase = "finish"
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? StudioError.message("视频保存失败。") }
         DiagnosticLog.shared.record("movie.completed", "frames=\(frameCount)")
         success = true
+        return ExportDetails(width: Int(size.width), height: Int(size.height), targetFPS: fps, frameCount: frameCount)
     }
 
     private struct NativeGIFReadFailure: Error {
@@ -250,8 +286,7 @@ actor LivePhotoExporter {
     private func writeGIF(source: URL, clip: Clip, settings: EditSettings, url: URL, duration: Double, progress: @escaping @Sendable (Double) -> Void) async throws {
         let size = settings.effectiveGIFSize
         let frameRate = settings.effectiveGIFFrameRate
-        let fps = Double(frameRate.rawValue)
-        let count = max(1, Int(ceil(duration * fps - 1e-9)))
+        let count = frameRate.frameCount(duration: duration)
         var gifSettings = settings
         gifSettings.muted = true
         let asset = AVURLAsset(url: source)
@@ -318,6 +353,7 @@ actor LivePhotoExporter {
     private func writeComposedGIF(asset: AVURLAsset, clip: Clip, settings: EditSettings, targetSize: CGSize?, maxDimension: Int, url: URL, duration: Double, frameRate: GIFFrameRate, count: Int, progress: @escaping @Sendable (Double) -> Void, completedFrames: Int) async throws {
         let fps = Double(frameRate.rawValue)
         let (composition, geometry) = try await MediaProcessor.composition(for: asset, clip: clip, settings: settings)
+        geometry.frameDuration = CMTime(value: 1, timescale: CMTimeScale(frameRate.rawValue))
         let outputSize = targetSize ?? Self.scaledGIFSize(geometry.renderSize, maxDimension: maxDimension)
         let reader = try AVAssetReader(asset: composition)
         let tracks = try await composition.loadTracks(withMediaType: .video)
