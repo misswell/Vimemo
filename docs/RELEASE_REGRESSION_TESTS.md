@@ -71,3 +71,10 @@
 - 首轮唯一失败的商品加载用例读取模拟器当前权益。数次模拟器测试启动未完成后，`priority-merged-2.log` 记录 iPhone 17 上原用例隔离通过。未改购买校验或测试断言。未执行 StoreKitTest 购买恢复退款集成用例。
 - 同组 4 项界面测试中，保存草稿与临时导出生命周期、短片裁剪与封面触控、长视频定位取消及确认通过。批量预览首次等待首帧超过 10 秒，诊断日志显示约 16 秒后才出首帧。`batch-preview-isolated.log` 记录原用例复测通过，首轮超时仍保留。高负载下未运行其他 UI 和 iPad 扩展测试。
 - `release-simulator.log`、`release-ios-automatic.log` 记录两种 Release 构建通过。真机首次构建未找到旧签名名称，改用现有 Apple Development 自动签名成功。iPhone 15 Pro 已安装并回读 com.vimemo.live 1.0.14（37），签名本地校验和嵌入描述文件设备匹配检查通过。两次启动均被 iOS 安全检查拒绝，详见 `device-launch-retry.log`。未改信任设置。真机操作、长视频性能和内存峰值、真实低磁盘及旧版升级未验收。
+
+## 2026-12-27 TestFlight 1.0.14（38）上传前回归
+
+基于 `15173ea`，仅将构建号从 37 升至 38。Xcode 27.3（27C47）、iOS 27.3、iPhone 17 模拟器，日志位于本机 `/tmp/Vimemo-TF38.phzZxzjE/regression.log`。
+
+- 138 项单元测试全部通过；按既有模拟器证书超时记录排除 `PurchaseTests.testVerifiedPurchaseSurvivesRelaunchAndRefundRevokesAccess`。另有 5 项指定界面测试全部通过：批量预览隐私默认、编辑预览播放与放大、短片裁剪及封面触控、GIF 导出及草稿恢复、长视频定位取消与确认。
+- 真实购买、恢复及退款未在本轮模拟器验证；仍需有效 StoreKit 测试环境。未进行真机交互、旧版升级、真实低磁盘及长视频性能验收。
