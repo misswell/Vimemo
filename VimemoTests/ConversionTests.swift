@@ -131,6 +131,50 @@ final class ConversionTests: XCTestCase {
         XCTAssertEqual(duration, 3, accuracy: 0.05)
     }
 
+    @MainActor func testSecondBatchUsesLastCommittedPrivacyAndFormatSettings() async throws {
+        let store = ProjectStore(root: folder)
+        var a = project(), b = project()
+        a.settings.preserveLocation = true
+        b.settings.preserveLocation = false
+        store.projects = [a, b]
+        var session = ExportSession(projects: store.projects)
+        let first = session.configured(format: .gif, quality: .high, videoFrameRate: .thirty,
+                                       gifSize: .large, gifFrameRate: .twentyFive, date: .remove, location: .remove)
+        session.commit(first, to: store)
+        let second = session.configured(format: .photo, quality: .compact, videoFrameRate: .sixty,
+                                        gifSize: .small, gifFrameRate: .five, date: .perProject, location: .perProject)
+        session.commit(second, to: store)
+        let restored = ProjectStore(root: folder)
+        XCTAssertEqual(restored.projects.count, 2)
+        for draft in restored.projects {
+            XCTAssertEqual(draft.settings.gifSize, .large)
+            XCTAssertEqual(draft.settings.gifFrameRate, .twentyFive)
+            XCTAssertFalse(draft.settings.preserveLocation)
+            XCTAssertFalse(draft.settings.preserveDate)
+            let output = try await LivePhotoExporter().export(source: source, project: draft, clip: draft.clips[0],
+                                                             directory: folder.appendingPathComponent(UUID().uuidString)) { _ in }
+            let image = try XCTUnwrap(CGImageSourceCreateWithURL(output.thumbnailURL as CFURL, nil))
+            let metadata = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [String: Any])
+            XCTAssertNil(metadata[kCGImagePropertyGPSDictionary as String])
+            let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            XCTAssertNil(exif?[kCGImagePropertyExifDateTimeOriginal as String])
+        }
+    }
+
+    func testProgressGateLimitsMainThreadUpdatesAndKeepsBoundaries() {
+        var gate = ExportProgressGate()
+        let start = ContinuousClock.now
+        var accepted = 0
+        for frame in 0..<36_000 {
+            let time = start.advanced(by: .milliseconds(frame * 1000 / 60))
+            if gate.accepts(Double(frame) / 36_000, now: time) { accepted += 1 }
+        }
+        XCTAssertEqual(accepted, 6000)
+        XCTAssertTrue(gate.accepts(1, now: start.advanced(by: .milliseconds(599_999))))
+        var next = ExportProgressGate()
+        XCTAssertTrue(next.accepts(0.05, now: start))
+    }
+
     func testMixedPrivacyIsReflectedInActualJPEGMetadata() async throws {
         let exporter = LivePhotoExporter()
         for preserve in [true, false] {

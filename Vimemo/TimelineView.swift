@@ -143,18 +143,19 @@ struct TimelineView: View {
     private func strip(width: CGFloat, selection: TimelineSelectionGeometry, plan: TimelineThumbnailPlan) -> some View {
         let visibleLeft = max(0, selection.left)
         let visibleRight = min(width, selection.right)
-        let cellWidth = plan.cellWidth(in: width)
         return ZStack(alignment: .topLeading) {
-            HStack(spacing: 0) {
-                ForEach(plan.times, id: \.self) { time in
-                    ZStack {
-                        StudioTheme.raised
-                        if let image = thumbnails.image(for: time, plan: plan) {
-                            Image(uiImage: image).resizable().scaledToFill()
-                        }
-                    }.frame(width: cellWidth, height: stripHeight).clipped()
+            ZStack(alignment: .leading) {
+                StudioTheme.raised
+                ForEach(plan.times.indices, id: \.self) { index in
+                    let cell = plan.cell(at: index, in: model.state, width: width)
+                    if cell.upperBound > cell.lowerBound,
+                       let image = thumbnails.image(for: plan.times[index], plan: plan) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: min(width, cell.upperBound - cell.lowerBound + 0.5), height: stripHeight)
+                            .clipped().offset(x: cell.lowerBound)
+                    }
                 }
-            }.offset(x: model.state.x(for: plan.times.first ?? 0, width: width))
+            }
                 .frame(width: width, height: stripHeight, alignment: .leading).clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 10)).offset(y: 8)
                 .allowsHitTesting(false)

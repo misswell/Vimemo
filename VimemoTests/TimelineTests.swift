@@ -1,5 +1,7 @@
 import XCTest
 import Combine
+import AVFoundation
+import UIKit
 @testable import Vimemo
 
 final class TimelineTests: XCTestCase {
@@ -33,6 +35,48 @@ final class TimelineTests: XCTestCase {
         let geometry = TimelineSelectionGeometry(state: model.state, clip: clip, width: strip)
         XCTAssertEqual(geometry.left, 10, accuracy: 0.0001)
         XCTAssertEqual(geometry.width, 5, accuracy: 0.0001, "The selection is drawn at its true time ratio")
+    }
+
+    func testMaximumZoomCoversWholeStripForShortAndSparseSources() {
+        for duration in [0.1, 0.5, 1, 3, 6, 120] {
+            for rate in [1.0, 8, 24, 29.97, 30, 60, 120] {
+                for anchor in [0.0, duration * 0.37, duration / 2, duration] {
+                    var state = TimelineState(duration: duration, frameRate: rate)
+                    state.zoom(to: 1_000_000, anchorTime: anchor, anchorFraction: 0.5)
+                    XCTAssertGreaterThanOrEqual(state.visibleDuration + 1e-9, state.minimumVisibleDuration)
+                    let plan = TimelineThumbnailPlan(state: state, frameRate: rate)
+                    var right: CGFloat = 0
+                    for index in plan.times.indices {
+                        let cell = plan.cell(at: index, in: state, width: strip)
+                        XCTAssertEqual(cell.lowerBound, right, accuracy: 0.00001)
+                        right = cell.upperBound
+                    }
+                    XCTAssertEqual(right, strip, accuracy: 0.00001)
+                }
+            }
+        }
+    }
+
+    @MainActor func testZoomReplacesCoarseSampleOutsideTolerance() async throws {
+        let file = try XCTUnwrap(Bundle(for: TimelineTests.self).url(forResource: "AudioFixture", withExtension: "mov"))
+        let frame = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { _ in }.cgImage)
+        var calls = 0
+        let manager = TimelineThumbnailManager { _, requested in
+            if requested.seconds == 3 { calls += 1 }
+            let offset = calls == 1 && requested.seconds == 3 ? 0.1 : 0
+            return (frame, requested + CMTime(seconds: offset, preferredTimescale: 600))
+        }
+        var state = TimelineState(duration: 6)
+        let overview = TimelineThumbnailPlan(state: state)
+        await manager.load(source: file, plan: overview)
+        await manager.load(source: file, plan: overview)
+        XCTAssertEqual(calls, 1)
+        state.zoom(to: 4, anchorTime: 3, anchorFraction: 0.5)
+        let precise = TimelineThumbnailPlan(state: state)
+        await manager.load(source: file, plan: precise)
+        XCTAssertEqual(calls, 2)
+        await manager.load(source: file, plan: precise)
+        XCTAssertEqual(calls, 2)
     }
 
     func testTheCeilingComesFromTheFrameGridNotAFixedSecond() {

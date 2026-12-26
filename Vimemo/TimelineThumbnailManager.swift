@@ -5,7 +5,17 @@ import SwiftUI
     /// Keyed by the source frame, so every viewport that asks for the same frame reuses the
     /// decode instead of asking for it again at a new pixel position.
     @Published private(set) var images: [Int: UIImage] = [:]
-    private let cache = NSCache<NSNumber, UIImage>()
+    private final class Sample {
+        let image: UIImage
+        let error: Double
+        init(_ image: UIImage, error: Double) {
+            self.image = image
+            self.error = error
+        }
+    }
+    typealias Decode = (AVAssetImageGenerator, CMTime) async throws -> (image: CGImage, actualTime: CMTime)
+    private let decode: Decode
+    private let cache = NSCache<NSNumber, Sample>()
     private let maximumSize = CGSize(width: 160, height: 160)
     private let maximumImageCount = 60
     private var source: URL?
@@ -13,14 +23,15 @@ import SwiftUI
     private var transform: CGAffineTransform?
     private var generation = UUID()
 
-    init() {
+    init(decode: @escaping Decode = { try await MediaProcessor.timedFrame($0, at: $1, trace: false) }) {
+        self.decode = decode
         cache.totalCostLimit = 16 * 1024 * 1024
         cache.countLimit = 120
     }
 
     func image(for time: Double, plan: TimelineThumbnailPlan) -> UIImage? {
         let key = plan.key(for: time)
-        if let exact = images[key] ?? cache.object(forKey: NSNumber(value: key)) { return exact }
+        if let image = images[key] ?? cache.object(forKey: NSNumber(value: key))?.image { return image }
         // Scan only the small published window. Avoid touching the entire NSCache
         // for each missing cell on every gesture update.
         let radius = plan.interval * plan.frameRate * 1.5
@@ -47,12 +58,19 @@ import SwiftUI
             cache.removeAllObjects()
             if !images.isEmpty { images = [:] }
         }
+        let tolerance = CMTime(seconds: min(0.5, plan.interval / 4), preferredTimescale: 600)
         let keep = Set(plan.times.map { plan.key(for: $0) })
         var loaded = images
         var publishedChange = false
-        for key in keep where loaded[key] == nil {
-            if let image = cache.object(forKey: NSNumber(value: key)) {
-                loaded[key] = image
+        var missing = keep
+        // Keep approximate images on screen while a tighter request is pending.
+        // Only a sample inside this viewport's tolerance can skip the decode.
+        for key in keep {
+            guard let sample = cache.object(forKey: NSNumber(value: key)),
+                  sample.error <= tolerance.seconds else { continue }
+            missing.remove(key)
+            if loaded[key] !== sample.image {
+                loaded[key] = sample.image
                 publishedChange = true
             }
         }
@@ -66,7 +84,7 @@ import SwiftUI
         // A pinch rewrites the request every frame. Cells the new viewport no longer asks for
         // stay until the strip is full again, so the row never blinks mid-gesture.
         if publishedChange { images = loaded }
-        guard keep.contains(where: { loaded[$0] == nil }) else { return }
+        guard !missing.isEmpty else { return }
         do {
             guard let asset else { return }
             if transform == nil {
@@ -82,7 +100,6 @@ import SwiftUI
             // Stored pixels plus a Core Image orientation: iOS 27's composited decoder can fail.
             generator.appliesPreferredTrackTransform = false
             generator.maximumSize = maximumSize
-            let tolerance = CMTime(seconds: min(0.5, plan.interval / 4), preferredTimescale: 600)
             generator.requestedTimeToleranceBefore = tolerance
             generator.requestedTimeToleranceAfter = tolerance
             let upright = transform ?? .identity
@@ -95,16 +112,18 @@ import SwiftUI
             try await withTaskCancellationHandler {
                 for time in orderedTimes {
                     let key = plan.key(for: time)
-                    if loaded[key] != nil { continue }
+                    if !missing.contains(key) { continue }
                     try Task.checkCancellation()
                     guard generation == request else { return }
                     let requested = CMTime(seconds: time, preferredTimescale: 600)
                     var frame: CGImage?
+                    var timingError = tolerance.seconds
                     do {
-                        let decoded = try await MediaProcessor.decodedFrame(generator, at: requested)
+                        let decoded = try await decode(generator, requested)
                         try Task.checkCancellation()
                         guard generation == request else { return }
-                        frame = try? MediaProcessor.oriented(decoded, transform: upright)
+                        frame = try? MediaProcessor.oriented(decoded.image, transform: upright)
+                        if frame != nil { timingError = abs((decoded.actualTime - requested).seconds) }
                     } catch is CancellationError {
                         return
                     } catch {
@@ -124,7 +143,7 @@ import SwiftUI
                     try Task.checkCancellation()
                     guard generation == request else { return }
                     let image = UIImage(cgImage: frame)
-                    cache.setObject(image, forKey: NSNumber(value: key), cost: frame.bytesPerRow * frame.height)
+                    cache.setObject(Sample(image, error: timingError), forKey: NSNumber(value: key), cost: frame.bytesPerRow * frame.height)
                     loaded[key] = image
                     if loaded.count > maximumImageCount {
                         loaded = loaded.filter { keep.contains($0.key) }

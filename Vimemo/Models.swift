@@ -96,7 +96,7 @@ struct EditSettings: Codable, Equatable {
     var maxOutputDuration: Double? { unlimitedDuration == true ? nil : 3 }
 }
 
-struct VideoProject: Codable, Identifiable {
+struct VideoProject: Codable, Identifiable, Equatable {
     var id = UUID()
     var title: String
     var filename: String
@@ -127,7 +127,7 @@ struct ExportDetails: Codable, Equatable {
     }
 }
 
-struct ExportRecord: Codable, Identifiable {
+struct ExportRecord: Codable, Identifiable, Equatable {
     var id = UUID()
     var projectTitle: String
     var format: OutputFormat

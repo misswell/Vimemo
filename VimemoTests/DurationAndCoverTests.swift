@@ -70,6 +70,13 @@ final class DurationAndCoverTests: XCTestCase {
         await assertLivePhotoRecognized(output.urls)
     }
 
+    func testTrimmingShowsSourceAndRestoresAlbumCover() {
+        let clip = Clip(start: 1, end: 3, cover: 2, coverPhotoFilename: "album.jpg")
+        XCTAssertNil(clip.previewPhotoFilename(seekingVideo: true))
+        XCTAssertEqual(clip.previewPhotoFilename(seekingVideo: false), "album.jpg")
+        XCTAssertEqual(clip.coverPhotoFilename, "album.jpg")
+    }
+
     @MainActor func testAlbumCoverPersistsMatchesPreviewAndKeepsLivePair() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -79,7 +86,7 @@ final class DurationAndCoverTests: XCTestCase {
         let photo = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 640)).image { context in
             UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 320, height: 640))
         }
-        let filename = try store.importCoverPhoto(try XCTUnwrap(photo.pngData()), project: project)
+        let filename = try await store.importCoverPhoto(try XCTUnwrap(photo.pngData()), project: project)
         project.settings.ratio = .square; project.settings.rotation = 1; project.settings.mirrored = true
         project.clips[0].coverPhotoFilename = filename
         store.update(project); store.persist()

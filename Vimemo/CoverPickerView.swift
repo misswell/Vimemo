@@ -122,7 +122,7 @@ struct CoverPickerView: View {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else { throw StudioError.message("照片下载失败，请确认 iCloud 原片可用。") }
                 try Task.checkCancellation()
-                let filename = try store.importCoverPhoto(data, project: project)
+                let filename = try await store.importCoverPhoto(data, project: project)
                 if let importedFilename { try? FileManager.default.removeItem(at: store.url(for: importedFilename)) }
                 importedFilename = filename; photoFilename = filename
             } catch is CancellationError {} catch { if !Task.isCancelled { errorMessage = error.localizedDescription } }

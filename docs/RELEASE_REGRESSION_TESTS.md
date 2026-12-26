@@ -14,6 +14,18 @@
 | 长 GIF 播放、隐藏、恢复及异步回调 | 读取和解码不占用主线程，预取受帧数及字节限制，取消后旧回调无效 | GIFPlaybackTests、StudioFlowTests.testGIFOptionsExportAndRestoreDraft |
 | 实况照片与 MOV | 系统识别配对，画面、封面、声音、时长和元数据正确 | ConversionTests |
 
+### 草稿安全、时间轴与性能专项
+
+| 场景 | 预期 | 自动化入口 |
+| --- | --- | --- |
+| 索引损坏，复制也失败，模拟切后台后重启 | 不覆盖索引，原草稿和作品保留，提示备份失败 | DraftStorageTests.testUnreadableIndexAndFailedBackupNeverReplaceOriginal |
+| 同窗口批量移除后再次沿用，切换格式 | JPEG 不恢复 GPS、日期，保留 GIF 选项，草稿重启一致 | ConversionTests.testSecondBatchUsesLastCommittedPrivacyAndFormatSettings |
+| 关闭保存后双向切换时长策略，退出和重启 | 当前策略有效，旧片段仍可恢复，原索引不变 | DraftStorageTests.testSessionDurationSurvivesExitWithoutChangingSavedClips |
+| 相册封面裁剪、读取中取消 | 拖动时选择源视频，松手恢复照片，取消不留新文件 | DurationAndCoverTests.testTrimmingShowsSourceAndRestoresAlbumCover、DraftStorageTests.testCancelledCoverImportLeavesNoFile |
+| 短视频、稀疏帧源放到最大，再从概览进入精细视图 | 缩略图连续覆盖可视区域，超过新容差的帧重新获取，同精度命中不重复获取 | TimelineTests.testMaximumZoomCoversWholeStripForShortAndSparseSources、testZoomReplacesCoarseSampleOutsideTolerance |
+| 反复保存、退出编辑、统计存储空间 | 相同内容不重复替换索引，退出只清理相关目录，跳过符号链接，分类字节数准确 | DraftStorageTests.testRepeatedSaveKeepsIndexAndOnlyCleansEditedProject、testStorageBreakdownCountsFilesOnceAndSkipsLinks |
+| 高帧率进度通知 | 常规回调间隔至少 100 ms，片段首尾可立即上报 | ConversionTests.testProgressGateLimitsMainThreadUpdatesAndKeepsBoundaries |
+
 真机另验旧版本升级、磁盘不足恢复、相册授权和后台中断、实际长视频与 1280 像素 30 fps GIF 的耗时、峰值内存和掉帧。模拟器测试不替代这些验收。
 
 ## 2026-12-22 至 23 日回归记录
@@ -50,3 +62,12 @@
 - `regression.log` 首轮 128 项单元测试中 127 项通过，4 项界面测试通过，覆盖长视频定位、批量预览与隐私、GIF 和 MOV 导出。系统实况识别、导出取消、草稿恢复和 GIF 播放测试通过。
 - 首轮商品加载失败测试读取到已解锁状态。此用例调用真实的当前权益查询，依赖未购买环境。新建独立模拟器后原样复测，`isolated.log` 记录 3 项购买权限测试通过。未修改交易验证或清理原模拟器。
 - 排除已知模拟器证书问题导致超时的购买恢复退款集成用例。真实购买、恢复和退款、旧版升级、低磁盘、后台中断和长视频真机性能尚未验证。
+
+## 2026-12-27 草稿安全、时间轴和性能修复回归
+
+基于 `fd0b62e` 的本轮工作树，Xcode 27.3（27C47），应用 1.0.14（37）。日志及结果包保存在本机 `build/Review/`。
+
+- `units.log` 记录 iOS 27.3 iPhone 18 Pro 首轮 138 项单元测试，137 项通过。新增 10 项全部通过，另覆盖系统 PHLivePhoto 识别、MOV、GIF、音频与导出取消。进度测试使用合成时钟，36,000 次输入中有 6,000 次常规更新通过限频，另验证结束值及下一片段首值。
+- 首轮唯一失败的商品加载用例读取模拟器当前权益。数次模拟器测试启动未完成后，`priority-merged-2.log` 记录 iPhone 17 上原用例隔离通过。未改购买校验或测试断言。未执行 StoreKitTest 购买恢复退款集成用例。
+- 同组 4 项界面测试中，保存草稿与临时导出生命周期、短片裁剪与封面触控、长视频定位取消及确认通过。批量预览首次等待首帧超过 10 秒，诊断日志显示约 16 秒后才出首帧。`batch-preview-isolated.log` 记录原用例复测通过，首轮超时仍保留。高负载下未运行其他 UI 和 iPad 扩展测试。
+- `release-simulator.log`、`release-ios-automatic.log` 记录两种 Release 构建通过。真机首次构建未找到旧签名名称，改用现有 Apple Development 自动签名成功。iPhone 15 Pro 已安装并回读 com.vimemo.live 1.0.14（37），签名本地校验和嵌入描述文件设备匹配检查通过。两次启动均被 iOS 安全检查拒绝，详见 `device-launch-retry.log`。未改信任设置。真机操作、长视频性能和内存峰值、真实低磁盘及旧版升级未验收。

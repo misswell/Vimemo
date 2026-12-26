@@ -12,7 +12,8 @@ struct SettingsView: View {
     @AppStorage("defaultQuality", store: AppAppearance.preferences) private var quality = ExportQuality.high.rawValue
     @AppStorage("defaultPreserveDate") private var preserveDate = true
     @AppStorage("defaultPreserveLocation") private var preserveLocation = false
-    @AppStorage("unlimitedDuration") private var unlimitedDuration = false
+    @AppStorage("unlimitedDuration", store: AppAppearance.preferences) private var unlimitedDuration = false
+    @State private var storageRevision = 0
     @State private var usage = "计算中…"
     @State private var storageDetail = ""
     @State private var showCacheResult = false
@@ -90,12 +91,12 @@ struct SettingsView: View {
                 Toggle("保留位置", isOn: $preserveLocation)
             }
             Section {
-                Toggle("保存草稿", isOn: Binding(get: { store.savesDrafts }, set: { store.setSavesDrafts($0); refreshStorage() }))
+                Toggle("保存草稿", isOn: Binding(get: { store.savesDrafts }, set: { store.setSavesDrafts($0); storageRevision += 1 }))
                     .accessibilityIdentifier("saveDrafts")
                 LabeledContent("本机空间", value: usage)
                 Text("\(store.savedDraftCount) 个草稿 · \(store.exports.count) 个作品").font(.subheadline)
                 Text(storageDetail).font(.caption).foregroundStyle(StudioTheme.secondary)
-                Button("清理临时缓存") { store.clearTemporaryCache(); refreshStorage(); showCacheResult = true }
+                Button("清理临时缓存") { store.clearTemporaryCache(); storageRevision += 1; showCacheResult = true }
                     .accessibilityIdentifier("clearTemporaryCache")
             } header: { Text("本机存储") } footer: {
                 Text("保存草稿默认开启。关闭后，本次编辑文件在返回时清理；已有草稿及导出作品保留，修改不自动保存。长按草稿或作品可删除本机文件，相册中的原视频与已保存作品不受影响。")
@@ -127,8 +128,19 @@ struct SettingsView: View {
             }.listRowBackground(Color.clear)
         }.navigationTitle("偏好设置").navigationBarTitleDisplayMode(.large)
             .tint(StudioTheme.accent)
-            .task { refreshStorage() }
-            .onChange(of: store.exports.count) { _, _ in refreshStorage() }
+            .task(id: storageRevision) {
+                do {
+                    let result = try await store.storageUsage()
+                    try Task.checkCancellation()
+                    usage = result.summary
+                    storageDetail = result.detail
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    usage = "暂时无法计算"
+                    storageDetail = ""
+                }
+            }
+            .onChange(of: store.exports.count) { _, _ in storageRevision += 1 }
             .alert("临时缓存已检查", isPresented: $showCacheResult) { Button("好", role: .cancel) {} } message: { Text("已清理可移除的临时文件。正在编辑或导出的文件、草稿及作品会保留。") }
             .onChange(of: unlimitedDuration) { _, enabled in store.setUnlimitedDuration(enabled) }
             .sheet(isPresented: $showPurchase) { UnlimitedPurchaseView { unlimitedDuration = true } }
@@ -143,10 +155,6 @@ struct SettingsView: View {
             .alert("恢复购买", isPresented: $showRestoreResult) {
                 Button("好", role: .cancel) {}
             } message: { Text(purchases.message ?? "已恢复不限制时长。") }
-    }
-    private func refreshStorage() {
-        usage = store.diskUsage
-        storageDetail = store.storageDetail
     }
     private func tip(_ title: String, _ content: String) -> some View {
         VStack(alignment: .leading, spacing: 7) { Text(title).font(.system(size: 13, weight: .medium)); Text(content).font(.system(size: 12)).foregroundStyle(StudioTheme.secondary).lineSpacing(3) }

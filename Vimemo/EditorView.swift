@@ -1,6 +1,12 @@
 import SwiftUI
 import AVKit
 
+extension Clip {
+    func previewPhotoFilename(seekingVideo: Bool) -> String? {
+        seekingVideo ? nil : coverPhotoFilename
+    }
+}
+
 struct EditorView: View {
     @EnvironmentObject private var store: ProjectStore
     @EnvironmentObject private var exporter: ExportCoordinator
@@ -116,7 +122,7 @@ struct EditorView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { store.update(project); store.persist(); dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 18, weight: .medium)) }.accessibilityLabel("返回工作台")
+                    Button { store.update(project); dismiss() } label: { Image(systemName: "chevron.left").font(.system(size: 18, weight: .medium)) }.accessibilityLabel("返回工作台")
                 }
                 ToolbarItem(placement: .principal) {
                     Button { titleDraft = project.title; showRename = true } label: {
@@ -383,7 +389,7 @@ struct EditorView: View {
                 }) { time, editing in
                     finding = false
                     timelineSeeking = editing
-                    seekFrame(time, scrubbing: editing)
+                    seekFrame(time, scrubbing: editing, videoOnly: editing)
                 }
                 if !finding {
                     if project.settings.maxOutputDuration == nil {
@@ -537,7 +543,7 @@ struct EditorView: View {
             }
             frameSettings = project.settings
         }
-        framePreview.request(time: time, photo: videoOnly ? nil : clip.coverPhotoFilename.map { store.url(for: $0) }, exact: !scrubbing)
+        framePreview.request(time: time, photo: clip.previewPhotoFilename(seekingVideo: videoOnly).map { store.url(for: $0) }, exact: !scrubbing)
     }
     private func refreshPreview(seekCover: Bool = true) {
         stopPlayback()

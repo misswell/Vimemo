@@ -4,6 +4,7 @@ import PhotosUI
 import UniformTypeIdentifiers
 import CoreTransferable
 import ImageIO
+import os
 
 struct ImportedMovie: Transferable {
     let url: URL
@@ -29,6 +30,28 @@ struct ImportedMovie: Transferable {
     }
 }
 
+// Serialise large image decodes without blocking gestures or accumulating pixel buffers.
+private actor CoverPhotoWriter {
+    static let shared = CoverPhotoWriter()
+    func write(_ data: Data, to destination: URL) throws {
+        try Task.checkCancellation()
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 4096
+              ] as CFDictionary) else {
+            throw StudioError.message("无法读取这张照片，请选择另一张图片。")
+        }
+        try Task.checkCancellation()
+        guard let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.95) else {
+            throw StudioError.message("无法编码封面照片。")
+        }
+        try Task.checkCancellation()
+        try jpeg.write(to: destination, options: .atomic)
+    }
+}
+
 @MainActor final class ProjectStore: ObservableObject {
     @Published var projects: [VideoProject] = []
     @Published var exports: [ExportRecord] = []
@@ -49,9 +72,12 @@ struct ImportedMovie: Transferable {
     private var cleanupAllowed = true
     private var activeImports = 0
     private var saveTask: Task<Void, Never>?
-    private struct Library: Codable { var projects: [VideoProject]; var exports: [ExportRecord] }
+    private var readFailure: String?
+    private var lastWritten: Library?
+    private struct Library: Codable, Equatable { var projects: [VideoProject]; var exports: [ExportRecord] }
 
-    init(root: URL? = nil, defaults: UserDefaults = .standard) {
+    init(root: URL? = nil, defaults: UserDefaults = .standard,
+         backupIndex: (URL, URL) throws -> Void = { try FileManager.default.copyItem(at: $0, to: $1) }) {
         var draftDefaults = defaults
         var defaultRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Vimemo", isDirectory: true)
         #if DEBUG
@@ -68,26 +94,26 @@ struct ImportedMovie: Transferable {
         do {
             try FileManager.default.createDirectory(at: self.root, withIntermediateDirectories: true)
             let index = self.root.appendingPathComponent("library.json")
-            if FileManager.default.fileExists(atPath: index.path) {
+            // A failed directory lookup must not be mistaken for an empty library.
+            let names = try FileManager.default.contentsOfDirectory(atPath: self.root.path)
+            if names.contains(index.lastPathComponent) {
                 let saved = try JSONDecoder().decode(Library.self, from: Data(contentsOf: index))
+                lastWritten = saved
                 savedProjects = saved.projects
                 projects = saved.projects
                 exports = saved.exports
+                if !savesDrafts { applySessionDuration() }
             }
+            if names.contains(where: { $0.hasPrefix("library-recovery-") }) { cleanupAllowed = false }
+            if cleanupAllowed { recoverExports(names) }
         } catch {
             cleanupAllowed = false
             let index = self.root.appendingPathComponent("library.json")
-            if FileManager.default.fileExists(atPath: index.path) {
-                try? FileManager.default.copyItem(at: index, to: self.root.appendingPathComponent("library-recovery-\(UUID().uuidString).json"))
-            }
-            errorMessage = "草稿库读取失败：\(error.localizedDescription)。原文件已保留为恢复副本。"
-        }
-        // Recovery copies may still refer to media that is absent from the current index.
-        if let files = try? FileManager.default.contentsOfDirectory(atPath: self.root.path) {
-            if files.contains(where: { $0.hasPrefix("library-recovery-") }) { cleanupAllowed = false }
-            if cleanupAllowed { recoverExports(files) }
-        } else {
-            cleanupAllowed = false
+            let backup = self.root.appendingPathComponent("library-recovery-\(UUID().uuidString).json")
+            let copied = (try? backupIndex(index, backup)) != nil
+            let detail = copied ? "已保留恢复副本。" : "未能创建恢复副本。"
+            readFailure = "草稿库读取失败：\(error.localizedDescription)。\(detail)已暂停写入和清理，请检查可用空间并重新打开应用。"
+            errorMessage = readFailure
         }
         cleanTemporaryFiles()
         if root == nil { cleanImportStaging() }
@@ -95,31 +121,47 @@ struct ImportedMovie: Transferable {
 
     func url(for filename: String) -> URL { root.appendingPathComponent(filename) }
     func setUnlimitedDuration(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: "unlimitedDuration")
-        for index in projects.indices {
-            projects[index].settings.unlimitedDuration = enabled
-            for clipIndex in projects[index].clips.indices {
-                projects[index].clips[clipIndex].normalize(sourceDuration: projects[index].duration, speed: projects[index].settings.speed, maxOutputDuration: projects[index].settings.maxOutputDuration)
-            }
-        }
+        defaults.set(enabled, forKey: "unlimitedDuration")
+        applySessionDuration()
         persist()
     }
 
-    func importCoverPhoto(_ data: Data, project: VideoProject) throws -> String {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 4096] as CFDictionary),
-              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.95) else {
-            throw StudioError.message("无法读取这张照片，请选择另一张图片。")
+    private func applySessionDuration() {
+        guard let enabled = defaults.object(forKey: "unlimitedDuration") as? Bool else { return }
+        projects = projects.map { sessionProject($0, unlimited: enabled) }
+    }
+
+    private func sessionProject(_ saved: VideoProject, unlimited: Bool) -> VideoProject {
+        var project = saved
+        project.settings.unlimitedDuration = unlimited
+        for index in project.clips.indices {
+            project.clips[index].normalize(sourceDuration: project.duration, speed: project.settings.speed,
+                                           maxOutputDuration: project.settings.maxOutputDuration)
         }
+        return project
+    }
+
+    func importCoverPhoto(_ data: Data, project: VideoProject) async throws -> String {
+        if let readFailure { throw StudioError.message(readFailure) }
         let filename = "Projects/\(project.id.uuidString)/cover-\(UUID().uuidString).jpg"
-        try jpeg.write(to: url(for: filename), options: .atomic)
+        let destination = url(for: filename)
+        try await CoverPhotoWriter.shared.write(data, to: destination)
+        if Task.isCancelled {
+            try? FileManager.default.removeItem(at: destination)
+            throw CancellationError()
+        }
         return filename
     }
+
     @discardableResult func persist() -> Bool {
+        guard readFailure == nil else { errorMessage = readFailure; return false }
+        let drafts = savesDrafts ? projects : savedProjects
+        let snapshot = Library(projects: drafts, exports: exports)
+        guard snapshot != lastWritten else { return true }
         do {
-            let drafts = savesDrafts ? projects : savedProjects
-            let data = try JSONEncoder().encode(Library(projects: drafts, exports: exports))
+            let data = try JSONEncoder().encode(snapshot)
             try data.write(to: root.appendingPathComponent("library.json"), options: .atomic)
+            lastWritten = snapshot
             savedProjects = drafts
             return true
         } catch {
@@ -140,7 +182,9 @@ struct ImportedMovie: Transferable {
         }
     }
     var savedDraftCount: Int { savedProjects.count }
-    var storageDetail: String { LibraryStorage.usage(root: root, savedProjects: savedProjects) }
+    func storageUsage() async throws -> LibraryStorage.Usage {
+        try await LibraryStorage.usage(root: root, savedProjects: savedProjects)
+    }
     func beginEditing(_ id: UUID) { editingIDs.insert(id) }
     func endEditing(_ id: UUID) {
         endEditing(ids: [id])
@@ -149,7 +193,7 @@ struct ImportedMovie: Transferable {
         guard !ids.isEmpty else { return }
         editingIDs.subtract(ids)
         discardUnsavedChanges(ids: ids)
-        cleanTemporaryFiles()
+        cleanTemporaryFiles(projectIDs: ids)
     }
     func endWorkspaceSession() {
         discardUnsavedChanges(ids: Set(projects.map(\.id)).subtracting(editingIDs))
@@ -161,7 +205,9 @@ struct ImportedMovie: Transferable {
         let saved = Dictionary(savedProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         projects = projects.compactMap { project in
             guard ids.contains(project.id) else { return project }
-            return saved[project.id]
+            guard let original = saved[project.id] else { return nil }
+            guard let unlimited = defaults.object(forKey: "unlimitedDuration") as? Bool else { return original }
+            return sessionProject(original, unlimited: unlimited)
         }
         persist()
     }
@@ -174,10 +220,10 @@ struct ImportedMovie: Transferable {
     }
     func protectExportFolder(_ folder: URL) { exportFolders.insert(folder) }
     func releaseExportFolder(_ folder: URL) { exportFolders.remove(folder) }
-    func cleanTemporaryFiles() {
+    func cleanTemporaryFiles(projectIDs: Set<UUID>? = nil) {
         guard cleanupAllowed, !importing, activeImports == 0 else { return }
         LibraryStorage.clean(root: root, projects: savedProjects + projects + exportInputs.values.flatMap { $0 },
-                             exports: exports, editingIDs: editingIDs, exportFolders: exportFolders)
+                             exports: exports, editingIDs: editingIDs, exportFolders: exportFolders, projectIDs: projectIDs)
     }
     private func cleanImportStaging() {
         guard !importing, activeImports == 0 else { return }
@@ -206,6 +252,7 @@ struct ImportedMovie: Transferable {
 
     func update(_ project: VideoProject) {
         guard let index = projects.firstIndex(where: { $0.id == project.id }) else { return }
+        guard projects[index] != project else { return }
         projects[index] = project
         saveTask?.cancel()
         saveTask = Task { [weak self] in
@@ -349,6 +396,7 @@ struct ImportedMovie: Transferable {
     }
 
     @discardableResult func importVideo(_ source: URL, title: String?) async throws -> VideoProject {
+        if let readFailure { throw StudioError.message(readFailure) }
         activeImports += 1
         defer { activeImports -= 1 }
         let operation = UUID().uuidString
@@ -390,7 +438,7 @@ struct ImportedMovie: Transferable {
                 }
                 if item.identifier == .quickTimeMetadataLocationISO6709 { location = try? await item.load(.stringValue) }
             }
-            let unlimitedDuration = UserDefaults.standard.bool(forKey: "unlimitedDuration")
+            let unlimitedDuration = defaults.bool(forKey: "unlimitedDuration")
             let end = unlimitedDuration ? duration : min(3, duration)
             var project = VideoProject(id: id, title: title ?? "视频 · \(Date().formatted(.dateTime.month().day().hour().minute()))", filename: filename, thumbnailFilename: thumbnailFilename, duration: duration, width: abs(oriented.width), height: abs(oriented.height), frameRate: Double(frameRate), originalDate: date, locationISO6709: location, clips: [Clip(start: 0, end: end, cover: end / 2)])
             project.settings.format = OutputFormat(rawValue: defaults.string(forKey: "defaultFormat") ?? "") ?? .livePhoto
@@ -486,13 +534,16 @@ struct ImportedMovie: Transferable {
         discardReservation(folder)
         return record
     }
-    var diskUsage: String {
-        let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
-        var bytes: Int64 = 0
-        while let file = enumerator?.nextObject() as? URL {
-            if let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), info.isRegularFile == true { bytes += Int64(info.fileSize ?? 0) }
-        }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
+/// Bound callback traffic before hopping to the main actor. Each clip gets
+/// a new clock so its first and final updates always get through.
+struct ExportProgressGate {
+    private var last: ContinuousClock.Instant?
+    mutating func accepts(_ fraction: Double, now: ContinuousClock.Instant = .now) -> Bool {
+        if fraction < 1, let last, now - last < .milliseconds(100) { return false }
+        last = now
+        return true
     }
 }
 
@@ -504,6 +555,7 @@ struct ImportedMovie: Transferable {
     @Published var completed: [ExportRecord] = []
     @Published var cancelled = false
     private var job: Task<Void, Never>?
+    private var activeFolder: URL?
     private let exporter = LivePhotoExporter()
 
     func cancel() { job?.cancel() }
@@ -539,14 +591,22 @@ struct ImportedMovie: Transferable {
                     self.status = "正在制作 \(index + 1) / \(entries.count) · \(project.title)"
                     let folder = store.root.appendingPathComponent("Exports/\(UUID().uuidString)", isDirectory: true)
                     store.protectExportFolder(folder)
-                    defer { store.releaseExportFolder(folder) }
+                    activeFolder = folder
+                    defer { activeFolder = nil; store.releaseExportFolder(folder) }
                     try store.reserveExport(folder)
                     var encoded = false
                     defer { if !encoded { store.discardReservation(folder) } }
+                    let gate = OSAllocatedUnfairLock(initialState: ExportProgressGate())
                     let media = try await exporter.export(source: store.url(for: project.filename), project: project, clip: clip, directory: folder) { [weak self] fraction in
-                        Task { @MainActor in self?.progress = (Double(index) + fraction) / Double(entries.count) }
+                        guard gate.withLock({ $0.accepts(fraction) }) else { return }
+                        let value = (Double(index) + fraction) / Double(entries.count)
+                        Task { @MainActor in
+                            guard let self, self.activeFolder == folder, value > self.progress else { return }
+                            self.progress = value
+                        }
                     }
                     encoded = true
+                    self.progress = Double(index + 1) / Double(entries.count)
                     var record = store.makeRecord(media, project: project, saved: false)
                     if saveToPhotos {
                         // Photos may suspend for permission or outlive our background task.

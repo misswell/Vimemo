@@ -20,12 +20,42 @@ extension EditSettings {
     }
 }
 
+/// The input media stays fixed for the sheet's lifetime. Each accepted export
+/// becomes the baseline for per-draft privacy and hidden format preferences.
+struct ExportSession {
+    private(set) var projects: [VideoProject]
+
+    func configured(format: OutputFormat, quality: ExportQuality, videoFrameRate: VideoFrameRate,
+                    gifSize: GIFSize, gifFrameRate: GIFFrameRate, date: ExportMetadataChoice,
+                    location: ExportMetadataChoice) -> [VideoProject] {
+        projects.map { source in
+            var project = source
+            project.settings.format = format
+            if format == .gif {
+                project.settings.gifSize = gifSize
+                project.settings.gifFrameRate = gifFrameRate
+            } else {
+                project.settings.quality = quality
+                if format == .video { project.settings.videoFrameRate = videoFrameRate }
+            }
+            project.settings.applyExportMetadata(date: date, location: location)
+            return project
+        }
+    }
+
+    @MainActor mutating func commit(_ batch: [VideoProject], to store: ProjectStore) {
+        projects = batch
+        store.updateExportSettings(batch)
+    }
+}
+
 struct ExportSheet: View {
     @EnvironmentObject private var store: ProjectStore
     @EnvironmentObject private var coordinator: ExportCoordinator
     @EnvironmentObject private var purchases: PurchaseStore
     @Environment(\.dismiss) private var dismiss
-    let projects: [VideoProject]
+    @State private var session: ExportSession
+    private var projects: [VideoProject] { session.projects }
     @State private var format: OutputFormat
     @State private var videoFrameRate: VideoFrameRate
     @State private var gifSize: GIFSize
@@ -42,7 +72,7 @@ struct ExportSheet: View {
     @State private var enlargedRecord: ExportRecord?
 
     init(projects: [VideoProject]) {
-        self.projects = projects
+        _session = State(initialValue: ExportSession(projects: projects))
         let settings = projects.first?.settings ?? EditSettings()
         _format = State(initialValue: settings.format)
         _quality = State(initialValue: settings.quality)
@@ -53,22 +83,10 @@ struct ExportSheet: View {
         _preserveLocation = State(initialValue: projects.count > 1 ? .perProject : (settings.preserveLocation ? .keep : .remove))
     }
     private var count: Int { projects.reduce(0) { $0 + $1.clips.count } }
-    // Only apply controls visible for this format. In a batch, hidden preferences
-    // such as another draft's GIF frame rate must survive a MOV export.
     private var configuredProjects: [VideoProject] {
-        projects.map { original in
-            var project = original
-            project.settings.format = format
-            if format == .gif {
-                project.settings.gifSize = gifSize
-                project.settings.gifFrameRate = gifFrameRate
-            } else {
-                project.settings.quality = quality
-                if format == .video { project.settings.videoFrameRate = videoFrameRate }
-            }
-            project.settings.applyExportMetadata(date: preserveDate, location: preserveLocation)
-            return project
-        }
+        session.configured(format: format, quality: quality, videoFrameRate: videoFrameRate,
+                           gifSize: gifSize, gifFrameRate: gifFrameRate,
+                           date: preserveDate, location: preserveLocation)
     }
 
     private var previewSelections: [ClipPreviewSelection] {
@@ -348,9 +366,9 @@ struct ExportSheet: View {
             showPurchase = true; return
         }
         let projects = configuredProjects
-        store.updateExportSettings(projects)
         started = coordinator.start(projects: projects, store: store, saveToPhotos: saveToPhotos, purchases: purchases)
-        if !started && ExportAccess.requiresUnlimited(projects) { showPurchase = true }
+        if started { session.commit(projects, to: store) }
+        else if ExportAccess.requiresUnlimited(projects) { showPurchase = true }
     }
 }
 

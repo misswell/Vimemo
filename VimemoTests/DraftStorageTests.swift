@@ -22,6 +22,104 @@ import UIKit
             UIColor.orange.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
         }
     }
+    func testUnreadableIndexAndFailedBackupNeverReplaceOriginal() async throws {
+        let original = ProjectStore(root: root, defaults: defaults)
+        let draft = try await original.importVideo(source, title: "Keep")
+        let output = try makeOutput(original, project: draft)
+        let index = original.url(for: "library.json")
+        let valid = try Data(contentsOf: index)
+        let broken = Data(valid.dropLast())
+        try broken.write(to: index, options: .atomic)
+        for _ in 0..<2 {
+            let store = ProjectStore(root: root, defaults: defaults) { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+            XCTAssertTrue(store.errorMessage?.contains("未能创建恢复副本") == true)
+            XCTAssertFalse(store.persist())
+            store.endWorkspaceSession()
+            store.clearTemporaryCache()
+            XCTAssertEqual(try Data(contentsOf: index), broken)
+            XCTAssertTrue(exists(store.url(for: draft.filename)))
+            XCTAssertTrue(exists(store.url(for: output.files[0])))
+        }
+        try valid.write(to: index, options: .atomic)
+        let restored = ProjectStore(root: root, defaults: defaults)
+        XCTAssertEqual(restored.projects.first?.id, draft.id)
+        XCTAssertEqual(restored.exports.first?.id, output.id)
+    }
+
+    func testSessionDurationSurvivesExitWithoutChangingSavedClips() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        store.setUnlimitedDuration(true)
+        let original = try await store.importVideo(source, title: "Long")
+        XCTAssertGreaterThan(original.clips[0].duration, 3)
+        store.setSavesDrafts(false)
+        let index = store.url(for: "library.json")
+        let saved = try Data(contentsOf: index)
+        store.setUnlimitedDuration(false)
+        store.endEditing(original.id)
+        let limited = ProjectStore(root: root, defaults: defaults)
+        XCTAssertEqual(limited.projects.first?.clips.first?.duration, 3)
+        XCTAssertEqual(limited.projects.first?.settings.unlimitedDuration, false)
+        limited.setUnlimitedDuration(true)
+        limited.endEditing(original.id)
+        let reopened = ProjectStore(root: root, defaults: defaults)
+        XCTAssertEqual(reopened.projects.first?.settings.unlimitedDuration, true)
+        XCTAssertEqual(reopened.projects.first?.clips, original.clips)
+        XCTAssertEqual(try Data(contentsOf: index), saved)
+    }
+
+    func testRepeatedSaveKeepsIndexAndOnlyCleansEditedProject() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        let draft = try await store.importVideo(source, title: "Before")
+        let other = try await store.importVideo(source, title: "Other")
+        let extra = try await store.importCoverPhoto(photo(), project: other)
+        let stale = try await store.importCoverPhoto(photo(), project: draft)
+        var changed = draft
+        changed.title = "After"
+        store.update(changed)
+        XCTAssertTrue(store.persist())
+        let index = store.url(for: "library.json")
+        // Holding a hard link prevents inode reuse if a redundant atomic write occurs.
+        let link = store.url(for: "prior.json")
+        try FileManager.default.linkItem(at: index, to: link)
+        store.update(changed)
+        store.endEditing(changed.id)
+        XCTAssertTrue(store.persist())
+        let keys: Set<URLResourceKey> = [.fileResourceIdentifierKey]
+        let fileID = try XCTUnwrap(index.resourceValues(forKeys: keys).fileResourceIdentifier)
+        XCTAssertTrue(fileID.isEqual(try link.resourceValues(forKeys: keys).fileResourceIdentifier))
+        XCTAssertFalse(exists(store.url(for: stale)))
+        XCTAssertTrue(exists(store.url(for: extra)))
+        store.cleanTemporaryFiles()
+        XCTAssertFalse(exists(store.url(for: extra)))
+    }
+
+    func testStorageBreakdownCountsFilesOnceAndSkipsLinks() async throws {
+        let manager = FileManager.default
+        let saved = VideoProject(title: "Saved", filename: "Projects/A/source.mov", thumbnailFilename: "",
+                                 duration: 1, width: 8, height: 8, frameRate: 30, clips: [Clip()])
+        for (path, size) in [("Projects/A/source.mov", 11), ("Projects/A/cover.jpg", 2),
+                             ("Projects/B/source.mov", 3), ("Exports/C/file", 7), ("library.json", 5)] {
+            let file = root.appendingPathComponent(path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0, count: size).write(to: file)
+        }
+        try manager.createSymbolicLink(at: root.appendingPathComponent("Projects/A/link"),
+                                       withDestinationURL: root.appendingPathComponent("Projects/B/source.mov"))
+        let usage = try await LibraryStorage.usage(root: root, savedProjects: [saved, saved])
+        XCTAssertEqual(usage, .init(total: 28, drafts: 13, exports: 7, temporary: 3))
+    }
+
+    func testCancelledCoverImportLeavesNoFile() async throws {
+        let store = ProjectStore(root: root, defaults: defaults)
+        let draft = try await store.importVideo(source, title: "Cancel")
+        let directory = store.url(for: draft.filename).deletingLastPathComponent()
+        let task = Task { try await store.importCoverPhoto(photo(), project: draft) }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertFalse(files.contains { $0.hasPrefix("cover-") })
+    }
+
     func testFormatDefaultsOnlyApplyToNewImports() async throws {
         let store = ProjectStore(root: root, defaults: defaults)
         let first = try await store.importVideo(source, title: "First")
@@ -46,7 +144,7 @@ import UIKit
         store.setSavesDrafts(false)
         store.beginEditing(project.id)
         project.title = "Unsaved edit"
-        project.clips[0].coverPhotoFilename = try store.importCoverPhoto(photo(), project: project)
+        project.clips[0].coverPhotoFilename = try await store.importCoverPhoto(photo(), project: project)
         let temporaryCover = store.url(for: project.clips[0].coverPhotoFilename!)
         store.update(project); store.persist(); store.cleanTemporaryFiles()
         XCTAssertTrue(exists(temporaryCover), "An open cover picker/editor must keep its files")
@@ -64,7 +162,7 @@ import UIKit
         var project = try await store.importVideo(source, title: "Temporary")
         store.beginEditing(project.id)
         project.settings.format = .photo
-        project.clips[0].coverPhotoFilename = try store.importCoverPhoto(photo(), project: project)
+        project.clips[0].coverPhotoFilename = try await store.importCoverPhoto(photo(), project: project)
         store.update(project)
         let lease = store.retainExportInputs([project])
         let folder = root.appendingPathComponent("Exports/\(UUID().uuidString)")
@@ -129,10 +227,10 @@ import UIKit
         let store = ProjectStore(root: root, defaults: defaults)
         var project = try await store.importVideo(source, title: "Covers")
         store.beginEditing(project.id)
-        let old = try store.importCoverPhoto(photo(), project: project)
+        let old = try await store.importCoverPhoto(photo(), project: project)
         project.clips[0].coverPhotoFilename = old; store.update(project); store.persist()
         let lease = store.retainExportInputs([project])
-        let new = try store.importCoverPhoto(photo(), project: project)
+        let new = try await store.importCoverPhoto(photo(), project: project)
         project.clips[0].coverPhotoFilename = new; store.update(project); store.persist()
         store.endEditing(project.id)
         XCTAssertTrue(exists(store.url(for: old)))

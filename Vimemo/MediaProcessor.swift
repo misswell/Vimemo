@@ -255,6 +255,10 @@ enum MediaProcessor {
     }
 
     static func decodedFrame(_ generator: AVAssetImageGenerator, at time: CMTime, trace: Bool = true) async throws -> CGImage {
+        try await timedFrame(generator, at: time, trace: trace).image
+    }
+
+    static func timedFrame(_ generator: AVAssetImageGenerator, at time: CMTime, trace: Bool) async throws -> (image: CGImage, actualTime: CMTime) {
         let operation = trace ? UUID().uuidString : "gif"
         if trace { DiagnosticLog.shared.record("frame.begin", "op=\(operation) time=\(time.seconds)") }
         let timeout = Task {
@@ -269,7 +273,7 @@ enum MediaProcessor {
                 let result = try await generator.image(at: time)
                 try Task.checkCancellation()
                 if trace { DiagnosticLog.shared.record("frame.completed", "op=\(operation) actual=\(result.actualTime.seconds)") }
-                return result.image
+                return (result.image, result.actualTime)
             } catch {
                 try Task.checkCancellation()
                 DiagnosticLog.shared.record("frame.failed", "op=\(operation)", error: error)

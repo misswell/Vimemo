@@ -20,7 +20,7 @@ struct TimelineState: Equatable {
         // ignored, because they would otherwise move the ceiling.
         let rate = frameRate.isFinite ? min(240, max(24, frameRate)) : 30
         minimumVisibleDuration = min(videoDuration, 2 / rate)
-        maximumZoomScale = max(200, CGFloat(videoDuration / minimumVisibleDuration))
+        maximumZoomScale = max(1, CGFloat(videoDuration / minimumVisibleDuration))
         viewportCenterTime = videoDuration / 2
     }
 
@@ -238,6 +238,14 @@ struct TimelineThumbnailPlan: Equatable {
     /// level that asks for the same frame.
     static func snap(_ time: Double, rate: Double) -> Double { (time * rate).rounded() / rate }
     func key(for time: Double) -> Int { Int((time * frameRate).rounded()) }
+
+    /// Clip each interval before sizing it. One sparse frame can cover the
+    /// entire visible window, even when its timestamp is far off screen.
+    func cell(at index: Int, in state: TimelineState, width: CGFloat) -> ClosedRange<CGFloat> {
+        let left = index == 0 ? 0 : state.x(for: times[index], width: width)
+        let right = index + 1 < times.count ? state.x(for: times[index + 1], width: width) : width
+        return max(0, min(width, left))...max(0, min(width, right))
+    }
 
     /// A cell narrower than one viewport slice is wasted work; one wider than the strip
     /// would push the row off screen, so the row always stays inside the visible frame.
